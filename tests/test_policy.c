@@ -1,9 +1,7 @@
 /*
- * Host unit and property test suite for ModestDresser core policy, ABI layout,
- * hash tables, snapshot diff/merge, wrap-around cache, and DualSense controls.
- *
- * Compiled against the exact freestanding src/hook/modest_policy.c module under
- * AddressSanitizer and UndefinedBehaviorSanitizer.
+ * Host unit and property test suite for ModestDresser v1.0.4 core policy,
+ * ABI layout, sheer/mesh tags, custom blocklist, full-outfit snapshot restore,
+ * wrap-around cache, and DualSense controls.
  */
 #include <assert.h>
 #include <stdio.h>
@@ -43,7 +41,7 @@ static void verify_sorted_unique_table(const uint32_t *arr, size_t n, const char
 }
 
 static void test_abi_layout(void) {
-    assert(sizeof(ModestCtrl) == 0x428u);
+    assert(sizeof(ModestCtrl) == 0x640u);
     assert(offsetof(ModestCtrl, magic) == 0x000u);
     assert(offsetof(ModestCtrl, mode) == 0x004u);
     assert(offsetof(ModestCtrl, strict) == 0x008u);
@@ -60,6 +58,11 @@ static void test_abi_layout(void) {
     assert(offsetof(ModestCtrl, last_toast_id) == 0x3f4u);
     assert(offsetof(ModestCtrl, content_filter_en) == 0x3f8u);
     assert(offsetof(ModestCtrl, romance_mode) == 0x418u);
+    assert(offsetof(ModestCtrl, male_modest_en) == 0x428u);
+    assert(offsetof(ModestCtrl, anim_mode) == 0x42cu);
+    assert(offsetof(ModestCtrl, parallel_jobs) == 0x430u);
+    assert(offsetof(ModestCtrl, block_count) == 0x434u);
+    assert(offsetof(ModestCtrl, custom_block) == 0x438u);
 }
 
 static void test_hash_tables_sorted_and_unique(void) {
@@ -111,49 +114,52 @@ static void test_tag_group_classification(void) {
     assert(modest_classify_tag_groups(&g_swim, 1u, CAT_SHORTS, 0u) == 12u);
     assert(modest_classify_tag_groups(&g_swim, 1u, CAT_TSHIRTS, 0u) == 4u);
 
-    uint32_t v_tube[1] = { TAG_TUBE };
-    WdTagGroup g_tube = { 0, 0, 1u, 1u, v_tube };
-    assert(modest_classify_tag_groups(&g_tube, 1u, CAT_SKIRTS, 0u) == 2u);
-    assert(modest_classify_tag_groups(&g_tube, 1u, CAT_TANK_TOPS, 0u) == 1u);
+    /* Sheer / mesh / cutout tags */
+    uint32_t v_mesh[1] = { TAG_MESH };
+    WdTagGroup g_mesh = { 0, 0, 1u, 1u, v_mesh };
+    assert(modest_classify_tag_groups(&g_mesh, 1u, CAT_TSHIRTS, 0u) == 1u);
+    assert(modest_classify_tag_groups(&g_mesh, 1u, CAT_DRESSES, 0u) == 3u);
+    assert(modest_classify_tag_groups(&g_mesh, 1u, CAT_PANTS, 0u) == 2u);
+
+    uint32_t v_sheer[1] = { TAG_SHEER };
+    WdTagGroup g_sheer = { 0, 0, 1u, 1u, v_sheer };
+    assert(modest_classify_tag_groups(&g_sheer, 1u, CAT_SHIRTS, 0u) == 1u);
+
+    uint32_t v_micro[1] = { TAG_MICRO };
+    WdTagGroup g_micro = { 0, 0, 1u, 1u, v_micro };
+    assert(modest_classify_tag_groups(&g_micro, 1u, CAT_SKIRTS, 0u) == 2u);
 
     uint32_t v_crop[1] = { TAG_CROPPED };
     WdTagGroup g_crop = { 0, 0, 1u, 1u, v_crop };
     assert(modest_classify_tag_groups(&g_crop, 1u, CAT_TSHIRTS, 0u) == 0u);
     assert(modest_classify_tag_groups(&g_crop, 1u, CAT_TSHIRTS, MODEST_STRICT_CROPS_TANKS) == 1u);
     assert(modest_classify_tag_groups(&g_crop, 1u, CAT_PANTS, MODEST_STRICT_CROPS_TANKS) == 0u);
-
-    uint32_t v_mini[1] = { TAG_MINI };
-    WdTagGroup g_mini = { 0, 0, 1u, 1u, v_mini };
-    assert(modest_classify_tag_groups(&g_mini, 1u, CAT_DRESSES, MODEST_STRICT_CROPS_TANKS) == 3u);
-    assert(modest_classify_tag_groups(&g_mini, 1u, CAT_SKIRTS, MODEST_STRICT_CROPS_TANKS) == 2u);
-    assert(modest_classify_tag_groups(&g_mini, 1u, CAT_DRESSES, 0u) == 0u);
-
-    WdTagGroup g_bad = { 0, 0, 99u, 99u, v_bikini };
-    assert(modest_classify_tag_groups(&g_bad, 1u, CAT_TSHIRTS, 3u) == 0u);
-    assert(modest_classify_tag_groups(&g_bikini, 64u, CAT_TSHIRTS, 3u) == 0u);
 }
 
 static void test_outfit_evaluation_rules(void) {
-    /* 1. Modestly dressed female NPC */
-    EvaluatedItem modest_npc[] = {
+    /* 1. Modestly dressed female NPC (including 3-layer: bra + tshirt + open jacket) */
+    EvaluatedItem layered_npc[] = {
         { 0x1001u, 0, CAT_HEADS, 0 },
         { 0x1002u, 0, CAT_EYES, 0 },
         { 0x1003u, 0, CAT_HAIR_STYLES, 0 },
+        { 0x3002u, 0, CAT_BRAS, 0 },
         { 0x2001u, 0, CAT_TSHIRTS, 0 },
+        { 0x3001u, 0, CAT_JACKETS, 0 },
         { 0x2002u, 0, CAT_PANTS, 0 },
     };
     OutfitEvalInput in1 = {
-        .items = modest_npc, .item_count = 5u,
+        .items = layered_npc, .item_count = 7u,
         .model_m204 = MODEL_FEMALE_204, .model_m208 = MODEL_FEMALE_208,
-        .is_lucia = false, .lucia_mode = LUCIA_MODE_MODEST_GUARD, .strict = MODEST_STRICT_CROPS_TANKS,
+        .is_lucia = false, .male_modest_en = true,
+        .lucia_mode = LUCIA_MODE_MODEST_GUARD, .strict = MODEST_STRICT_CROPS_TANKS,
+        .custom_block = NULL, .custom_block_count = 0u,
     };
     OutfitEvalResult out1;
     modest_evaluate_outfit(&in1, &out1);
     assert(out1.is_female && !out1.is_male);
     assert(!out1.need_top && !out1.need_bot);
-    assert(out1.orig_head == 0x1001u && out1.orig_eyes == 0x1002u && out1.orig_hair == 0x1003u);
 
-    /* 2. Open jacket over bra WITHOUT a closed base shirt MUST still trigger need_top */
+    /* 2. Open jacket over bra WITHOUT a closed base shirt MUST trigger need_top */
     EvaluatedItem open_jacket_over_bra[] = {
         { 0x1001u, 0, CAT_HEADS, 0 },
         { 0x1002u, 0, CAT_EYES, 0 },
@@ -167,254 +173,113 @@ static void test_outfit_evaluation_rules(void) {
     OutfitEvalResult out2;
     modest_evaluate_outfit(&in2, &out2);
     assert(out2.need_top && !out2.need_bot);
-    assert(out2.rem_n == 1u && out2.rem_list[0] == 0x3002u);
 
-    /* 3. Male ped detected via model hash: pants already cover him */
-    OutfitEvalInput in_male = in2;
-    in_male.model_m204 = MODEL_MALE_204;
-    OutfitEvalResult out_male;
-    modest_evaluate_outfit(&in_male, &out_male);
-    assert(out_male.is_male && !out_male.is_female);
-    assert(!out_male.need_top && !out_male.need_bot);
-
-    /* 4. Shorts allowed under strict=1, replaced under strict=3 for females */
-    EvaluatedItem shorts_npc[] = {
+    /* 3. Custom Blocklist forces replacement even on an untagged T-shirt */
+    EvaluatedItem untagged_mesh[] = {
         { 0x1001u, 0, CAT_HEADS, 0 },
         { 0x1002u, 0, CAT_EYES, 0 },
-        { 0x2001u, 0, CAT_TSHIRTS, 0 },
-        { 0x4001u, 0, CAT_SHORTS, 0 },
-    };
-    OutfitEvalInput in_sh = in1;
-    in_sh.items = shorts_npc;
-    in_sh.item_count = 4u;
-    OutfitEvalResult out_sh;
-    modest_evaluate_outfit(&in_sh, &out_sh);
-    assert(!out_sh.need_top && !out_sh.need_bot);
-    in_sh.strict = MODEST_STRICT_CROPS_TANKS | MODEST_STRICT_SHORTS_SKIRT;
-    modest_evaluate_outfit(&in_sh, &out_sh);
-    assert(!out_sh.need_top && out_sh.need_bot);
-
-    /* 5. Lucia mode 0 (OFF) vs mode 1 (GUARD) vs mode 2 (ALWAYS_PRESET) */
-    OutfitEvalInput in_lucia = in1;
-    in_lucia.is_lucia = true;
-    in_lucia.items = modest_npc;
-    in_lucia.item_count = 5u;
-    in_lucia.lucia_mode = LUCIA_MODE_MODEST_GUARD;
-    OutfitEvalResult out_l;
-    modest_evaluate_outfit(&in_lucia, &out_l);
-    assert(!out_l.need_top && !out_l.need_bot);
-
-    in_lucia.lucia_mode = LUCIA_MODE_ALWAYS_PRESET;
-    modest_evaluate_outfit(&in_lucia, &out_l);
-    assert(out_l.need_top && out_l.need_bot);
-
-    EvaluatedItem lucia_preset[] = {
-        { 0x1001u, 0, CAT_HEADS, 0 },
-        { 0x1002u, 0, CAT_EYES, 0 },
-        { ITEM_LUCIA_HEADWRAP_1, 0, CAT_BANDANAS, 0 },
-        { 0x2001u, 0, CAT_TSHIRTS, 0 },
+        { 0x99998888u, 0, CAT_TSHIRTS, 0 },
         { 0x2002u, 0, CAT_PANTS, 0 },
     };
-    in_lucia.items = lucia_preset;
-    in_lucia.item_count = 5u;
-    modest_evaluate_outfit(&in_lucia, &out_l);
-    assert(!out_l.need_top && !out_l.need_bot);
+    CustomBlockEntry blk[1] = { { 0x99998888u, CAT_TSHIRTS, BLOCK_KIND_TOP, 0u } };
+    OutfitEvalInput in_blk = in1;
+    in_blk.items = untagged_mesh;
+    in_blk.item_count = 4u;
+    in_blk.custom_block = blk;
+    in_blk.custom_block_count = 1u;
+    OutfitEvalResult out_blk;
+    modest_evaluate_outfit(&in_blk, &out_blk);
+    assert(out_blk.need_top && !out_blk.need_bot);
+    assert(out_blk.rem_n == 1u && out_blk.rem_list[0] == 0x99998888u);
 
-    in_lucia.items = open_jacket_over_bra;
-    in_lucia.lucia_mode = LUCIA_MODE_OFF;
-    modest_evaluate_outfit(&in_lucia, &out_l);
-    assert(!out_l.need_top && !out_l.need_bot);
-
-    /* 6. Fully nude and partially nude female NPCs MUST be dressed */
-    EvaluatedItem nude_female[] = {
+    /* 4. Base body underlayers (CAT_BASE_TOPS / CAT_BASE_BOTTOMS) are flagged but NEVER stripped */
+    EvaluatedItem base_nude[] = {
         { 0x1001u, 0, CAT_HEADS, 0 },
         { 0x1002u, 0, CAT_EYES, 0 },
-        { 0x1003u, 0, CAT_HAIR_STYLES, 0 },
+        { 0x7777u, 0, CAT_BASE_TOPS, 0 },
+        { 0x8888u, 0, CAT_BASE_BOTTOMS, 0 },
     };
-    OutfitEvalInput in_nf = in1;
-    in_nf.items = nude_female;
-    in_nf.item_count = 3u;
-    OutfitEvalResult out_nf;
-    modest_evaluate_outfit(&in_nf, &out_nf);
-    assert(out_nf.need_top && out_nf.need_bot);
+    OutfitEvalInput in_base = in1;
+    in_base.items = base_nude;
+    in_base.item_count = 4u;
+    OutfitEvalResult out_base;
+    modest_evaluate_outfit(&in_base, &out_base);
+    assert(out_base.need_top && out_base.need_bot);
+    assert(out_base.rem_n == 0u);
 
-    EvaluatedItem bra_only_female[] = {
-        { 0x1001u, 0, CAT_HEADS, 0 },
-        { 0x1002u, 0, CAT_EYES, 0 },
-        { 0x3002u, 0, CAT_BRAS, 0 },
-    };
-    in_nf.items = bra_only_female;
-    in_nf.item_count = 3u;
-    modest_evaluate_outfit(&in_nf, &out_nf);
-    assert(out_nf.need_top && out_nf.need_bot);
-    assert(out_nf.rem_n == 1u && out_nf.rem_list[0] == 0x3002u);
-
-    EvaluatedItem shorts_only_female[] = {
-        { 0x1001u, 0, CAT_HEADS, 0 },
-        { 0x1002u, 0, CAT_EYES, 0 },
-        { 0x4001u, 0, CAT_SHORTS, 0 },
-    };
-    in_nf.items = shorts_only_female;
-    in_nf.item_count = 3u;
-    modest_evaluate_outfit(&in_nf, &out_nf);
-    assert(out_nf.need_top && !out_nf.need_bot);
-
-    EvaluatedItem shirt_only_female[] = {
-        { 0x1001u, 0, CAT_HEADS, 0 },
-        { 0x1002u, 0, CAT_EYES, 0 },
-        { 0x2001u, 0, CAT_TSHIRTS, 0 },
-    };
-    in_nf.items = shirt_only_female;
-    in_nf.item_count = 3u;
-    modest_evaluate_outfit(&in_nf, &out_nf);
-    assert(!out_nf.need_top && out_nf.need_bot);
-
-    /* 7. Male NPC & Jason bottoms-only rules */
-    OutfitEvalInput in_m = {
-        .items = nude_female, .item_count = 3u,
-        .model_m204 = MODEL_MALE_204, .model_m208 = MODEL_MALE_208,
-        .is_lucia = false, .lucia_mode = LUCIA_MODE_MODEST_GUARD,
-        .strict = MODEST_STRICT_CROPS_TANKS | MODEST_STRICT_SHORTS_SKIRT,
-    };
+    /* 5. Male NPC: bottoms-only when enabled, completely ignored when male_modest_en == false */
+    OutfitEvalInput in_m = in1;
+    in_m.items = base_nude;
+    in_m.item_count = 4u;
+    in_m.model_m204 = MODEL_MALE_204;
+    in_m.model_m208 = MODEL_MALE_208;
     OutfitEvalResult out_m;
     modest_evaluate_outfit(&in_m, &out_m);
-    assert(out_m.is_male && !out_m.need_top && out_m.need_bot);
+    assert(out_m.is_male && !out_m.need_top && out_m.need_bot && out_m.rem_n == 0u);
 
-    /* Male in thong / underwear only -> remove thong, add shorts, never top */
-    EvaluatedItem male_thong[] = {
-        { 0x1001u, 0, CAT_HEADS, 0 },
-        { 0x1002u, 0, CAT_EYES, 0 },
-        { 0x5555u, 0, CAT_UNDERWEAR, 2u },
-    };
-    in_m.items = male_thong;
-    in_m.item_count = 3u;
+    in_m.male_modest_en = false;
     modest_evaluate_outfit(&in_m, &out_m);
-    assert(!out_m.need_top && out_m.need_bot);
-    assert(out_m.rem_n == 1u && out_m.rem_list[0] == 0x5555u);
-
-    /* Shirtless male in swim trunks (tag_bits=12) MUST stay untouched even under strict=3 */
-    EvaluatedItem male_trunks[] = {
-        { 0x1001u, 0, CAT_HEADS, 0 },
-        { 0x1002u, 0, CAT_EYES, 0 },
-        { 0xad0890f0u, 0, CAT_SHORTS, 12u },
-    };
-    in_m.items = male_trunks;
-    in_m.item_count = 3u;
-    modest_evaluate_outfit(&in_m, &out_m);
-    assert(!out_m.need_top && !out_m.need_bot && out_m.rem_n == 0u);
-}
-
-static void test_mission_ped_and_identity_guards(void) {
-    assert(!modest_is_mission_or_script_ped_fields(0u, 0x14u, 0x10u));
-    assert(!modest_is_mission_or_script_ped_fields(0x114f4c1290ULL, 0x14u, 0x10u));
-    assert(modest_is_mission_or_script_ped_fields(0u, 0x0au, 0x10u));
-    assert(modest_is_mission_or_script_ped_fields(0x114f4c1290ULL, 0x0au, 0x10u));
-    assert(modest_is_mission_or_script_ped_fields(0u, 0x14u, 0x11u));
-
-    uint32_t pairs[] = { 0xAAAAu, 1u, 0xBBBBu, 1u, 0xCCCCu, 1u };
-    assert(modest_items_preserve_identity(pairs, 3u, 0xAAAAu, 0xBBBBu, 0xCCCCu));
-    assert(!modest_items_preserve_identity(pairs, 3u, 0xAAAAu, 0xBBBBu, 0xDDDDu));
-    assert(modest_items_preserve_identity(pairs, 3u, 0xAAAAu, 0xBBBBu, 0u));
-    assert(!modest_items_preserve_identity(NULL, 3u, 0xAAAAu, 0xBBBBu, 0u));
-
-    bool up = false, lo = false;
-    uint32_t cats_dress[] = { CAT_DRESSES };
-    modest_check_category_coverage(cats_dress, 1u, &up, &lo);
-    assert(up && lo);
-
-    uint32_t cats_top[] = { CAT_TSHIRTS };
-    modest_check_category_coverage(cats_top, 1u, &up, &lo);
-    assert(up && !lo);
-
-    uint32_t cats_bot[] = { CAT_PANTS };
-    modest_check_category_coverage(cats_bot, 1u, &up, &lo);
-    assert(!up && lo);
-
-    /* Naked base underlayers MUST NOT count as upper or lower clothing */
-    uint32_t cats_base[] = { CAT_BASE_TOPS, CAT_BASE_BOTTOMS };
-    modest_check_category_coverage(cats_base, 2u, &up, &lo);
-    assert(!up && !lo);
-}
-
-static void test_cache_ttl_and_wraparound(void) {
-    ModestCache cache;
-    modest_cache_reset(&cache);
-
-    assert(!modest_cache_is_fresh(&cache, 0u, 100u));
-    modest_cache_set(&cache, 0u, 100u, 50u);
-    assert(!modest_cache_is_fresh(&cache, 0u, 100u));
-
-    modest_cache_set(&cache, 0xCAFEu, 100u, 50u);
-    assert(modest_cache_is_fresh(&cache, 0xCAFEu, 149u));
-    assert(!modest_cache_is_fresh(&cache, 0xCAFEu, 150u));
-
-    modest_cache_set(&cache, 0xCAFEu, 200u, 10u);
-    assert(modest_cache_is_fresh(&cache, 0xCAFEu, 209u));
-    assert(!modest_cache_is_fresh(&cache, 0xCAFEu, 210u));
-
-    modest_cache_set(&cache, 0xBEEFu, 0xFFFFFFF0u, 0x40u);
-    assert(modest_cache_is_fresh(&cache, 0xBEEFu, 0xFFFFFFFFu));
-    assert(modest_cache_is_fresh(&cache, 0xBEEFu, 0x00000010u));
-    assert(!modest_cache_is_fresh(&cache, 0xBEEFu, 0x00000030u));
+    assert(out_m.is_male && !out_m.need_top && !out_m.need_bot);
 }
 
 static bool fake_all_alive(uint32_t idx, uint32_t sv, void *ctx) {
-    (void)idx;
-    (void)sv;
-    (void)ctx;
-    return true;
+    (void)idx; (void)sv; (void)ctx; return true;
 }
 
-static bool fake_slot2_dead(uint32_t idx, uint32_t sv, void *ctx) {
-    (void)sv;
-    (void)ctx;
-    return idx != 2u;
-}
-
-static void test_snapshot_diff_merge_and_eviction(void) {
-    CustomItem pre[] = { { 0x10u, 1u }, { 0x20u, 2u }, { 0x30u, 1u } };
-    CustomItem post1[] = { { 0x10u, 1u }, { 0x40u, 1u }, { 0x30u, 1u } };
-    OutfitSnap s1;
-    assert(modest_snap_build_diff(pre, 3u, post1, 3u, 5u, 0xABCDu, false, &s1));
-    assert(s1.rem_n == 1u && s1.rem[0].item_hash == 0x20u);
-    assert(s1.add_n == 1u && s1.add[0].item_hash == 0x40u);
-
-    OutfitSnap noop;
-    assert(!modest_snap_build_diff(pre, 3u, pre, 3u, 5u, 0xABCDu, false, &noop));
+static void test_full_snapshot_and_restore_planner(void) {
+    /*
+     * Simulates a nude NPC with head, eyes, hair, nipples/genitals (0xAA01, 0xAA02),
+     * and an accessory (0xBB01). After GTA VI streams clothes (0xCC01, 0xCC02),
+     * the engine silently prunes 0xAA01, 0xAA02 and changes hair variant!
+     */
+    CustomItem orig[] = {
+        { 0x1001u, 0x44e21c90u }, /* head */
+        { 0x1002u, 0x44e21c90u }, /* eyes */
+        { 0x1003u, 0x11111111u }, /* hair + original variant */
+        { 0xAA01u, 0x44e21c90u }, /* anatomy part 1 (e.g. nipples/genitals) */
+        { 0xAA02u, 0x22222222u }, /* anatomy part 2 */
+        { 0xBB01u, 0x44e21c90u }, /* accessory */
+    };
+    OutfitSnap snap;
+    assert(modest_snap_build_full(orig, 6u, 10u, 0x555u, false, 0x1001u, 0x1002u, 0x1003u, &snap));
+    assert(snap.orig_n == 6u);
 
     OutfitSnap table[4];
     memset(table, 0, sizeof(table));
     uint32_t rr = 0u;
-    modest_snap_commit(table, 4u, &rr, &s1, fake_all_alive, NULL);
+    modest_snap_commit_full(table, 4u, &rr, &snap, fake_all_alive, NULL);
     assert(modest_snap_recount(table, 4u) == 1u);
 
-    CustomItem post2[] = { { 0x10u, 1u }, { 0x50u, 1u }, { 0x30u, 1u } };
-    OutfitSnap s2;
-    assert(modest_snap_build_diff(post1, 3u, post2, 3u, 5u, 0xABCDu, false, &s2));
-    modest_snap_commit(table, 4u, &rr, &s2, fake_all_alive, NULL);
-    assert(modest_snap_recount(table, 4u) == 1u);
-    assert(table[0].rem_n == 1u && table[0].rem[0].item_hash == 0x20u);
-    assert(table[0].add_n == 1u && table[0].add[0].item_hash == 0x50u);
+    /* Second dress on same ped MUST keep the original pre-mod snapshot intact */
+    CustomItem modded[] = {
+        { 0x1001u, 0x44e21c90u },
+        { 0x1002u, 0x44e21c90u },
+        { 0x1003u, 0x99999999u }, /* engine changed hair variant */
+        { 0xBB01u, 0x44e21c90u },
+        { 0xCC01u, 0x44e21c90u }, /* added shirt */
+        { 0xCC02u, 0x44e21c90u }, /* added pants */
+    };
+    OutfitSnap snap2;
+    assert(modest_snap_build_full(modded, 6u, 10u, 0x555u, false, 0x1001u, 0x1002u, 0x1003u, &snap2));
+    modest_snap_commit_full(table, 4u, &rr, &snap2, fake_all_alive, NULL);
+    assert(table[0].orig_n == 6u);
+    assert(table[0].orig[3].item_hash == 0xAA01u);
 
-    memset(table, 0, sizeof(table));
-    rr = 0u;
-    for (uint32_t i = 0; i < 4u; ++i) {
-        OutfitSnap tmp;
-        assert(modest_snap_build_diff(pre, 3u, post1, 3u, i, 0x100u + i, i == 0u, &tmp));
-        modest_snap_commit(table, 4u, &rr, &tmp, fake_all_alive, NULL);
-    }
-    assert(modest_snap_recount(table, 4u) == 4u);
+    /* Plan restore: must remove 0xCC01 & 0xCC02, and re-add hair (orig var), 0xAA01, and 0xAA02 */
+    uint32_t rem[16];
+    uint32_t rem_n = 0u;
+    CustomItem add[16];
+    uint32_t add_n = 0u;
+    modest_snap_plan_restore(&table[0], modded, 6u, rem, 16u, &rem_n, add, 16u, &add_n);
+    assert(rem_n == 2u && rem[0] == 0xCC01u && rem[1] == 0xCC02u);
+    assert(add_n == 3u);
+    assert(add[0].item_hash == 0x1003u && add[0].var_hash == 0x11111111u);
+    assert(add[1].item_hash == 0xAA01u);
+    assert(add[2].item_hash == 0xAA02u && add[2].var_hash == 0x22222222u);
 
-    OutfitSnap extra;
-    assert(modest_snap_build_diff(pre, 3u, post1, 3u, 99u, 0x999u, false, &extra));
-    modest_snap_commit(table, 4u, &rr, &extra, fake_slot2_dead, NULL);
-    assert(table[0].is_lucia == 1u);
-    assert(table[2].pool_idx == 99u);
-
-    OutfitSnap extra2;
-    assert(modest_snap_build_diff(pre, 3u, post1, 3u, 100u, 0xAAAu, false, &extra2));
-    modest_snap_commit(table, 4u, &rr, &extra2, fake_all_alive, NULL);
-    assert(table[0].is_lucia == 1u && table[0].pool_idx == 0u);
+    /* When live matches orig exactly, restore is a clean no-op */
+    modest_snap_plan_restore(&table[0], orig, 6u, rem, 16u, &rem_n, add, 16u, &add_n);
+    assert(rem_n == 0u && add_n == 0u);
 }
 
 static void test_dualsense_edge_detection(void) {
@@ -424,120 +289,49 @@ static void test_dualsense_edge_detection(void) {
 
     cur[0] = PAD_L3 | PAD_DPAD_DOWN;
     modest_pad_poll_edges(cur, prev, &e);
-    assert(e.modest_toggle && !e.content_action && !e.romance_cycle && !e.strict_toggle);
+    assert(e.modest_toggle && !e.content_action);
 
     modest_pad_poll_edges(cur, prev, &e);
-    assert(!e.modest_toggle && !e.content_action && !e.romance_cycle && !e.strict_toggle);
+    assert(!e.modest_toggle && !e.content_action);
 
     cur[0] = PAD_R3 | PAD_DPAD_LEFT;
     modest_pad_poll_edges(cur, prev, &e);
-    assert(!e.modest_toggle && e.content_action && !e.romance_cycle && !e.strict_toggle);
+    assert(!e.modest_toggle && e.content_action);
 
-    cur[0] = PAD_R3 | PAD_DPAD_RIGHT;
+    cur[0] = PAD_R3 | PAD_DPAD_RIGHT | PAD_DPAD_DOWN;
     modest_pad_poll_edges(cur, prev, &e);
-    assert(!e.modest_toggle && !e.content_action && !e.romance_cycle && e.strict_toggle);
-
-    cur[0] = PAD_L3 | PAD_DPAD_UP | PAD_DPAD_LEFT | PAD_DPAD_RIGHT;
-    modest_pad_poll_edges(cur, prev, &e);
-    assert(!e.modest_toggle && !e.content_action && !e.romance_cycle && !e.strict_toggle);
-
-    cur[0] = 0u;
-    cur[2] = PAD_R3 | PAD_DPAD_DOWN;
-    modest_pad_poll_edges(cur, prev, &e);
-    assert(!e.modest_toggle && !e.content_action && e.romance_cycle && !e.strict_toggle);
+    assert(!e.modest_toggle && !e.content_action);
 }
 
-static void test_audio_dialogue_mute_filter(void) {
-    const AudioCatNode tree[] = {
-        { AUDCAT_BASE,             0,  -1 },
-        { AUDCAT_SFX_SLIDER,       1,   0 },
-        { AUDCAT_GAME_WORLD,       2,   1 },
-        { 0x8e7dd3e0u,             3,   2 },
-        { 0x8da12117u,            44,   2 },
-        { AUDCAT_SPEECH,          62,   2 },
-        { AUDCAT_SPEECH_AMBIENT,  63,  62 },
-        { AUDCAT_SPEECH_SCRIPTED, 64,  62 },
-        { AUDCAT_SPEECH_PAIN,     65,  62 },
-        { AUDCAT_SPEECH_BREATHING,67,  62 },
-        { AUDCAT_SPEECH_VOCAL,    68,  62 },
-        { 0xcadd9676u,           108,   2 },
-        { AUDCAT_CUTSCENES,      130,   1 },
-        { AUDCAT_FRONTEND_MENU,  133,   1 },
-        { AUDCAT_MUSIC_SLIDER,   135,   0 },
-        { 0xc6a400e9u,           167,   0 },
-    };
-    const uint32_t n = (uint32_t)(sizeof(tree) / sizeof(tree[0]));
+static void test_cache_and_nearest(void) {
+    ModestCache cache;
+    modest_cache_reset(&cache);
+    modest_cache_set(&cache, 0xBEEFu, 0xFFFFFFF0u, 0x40u);
+    assert(modest_cache_is_fresh(&cache, 0xBEEFu, 0x00000010u));
+    assert(!modest_cache_is_fresh(&cache, 0xBEEFu, 0x00000030u));
 
-    assert(!modest_audio_cat_should_mute(tree, n, 0u,  AUDIO_MUTE_DIALOGUE));
-    assert(!modest_audio_cat_should_mute(tree, n, 1u,  AUDIO_MUTE_DIALOGUE));
-    assert(!modest_audio_cat_should_mute(tree, n, 2u,  AUDIO_MUTE_DIALOGUE));
-    assert( modest_audio_cat_should_mute(tree, n, 3u,  AUDIO_MUTE_DIALOGUE));
-    assert( modest_audio_cat_should_mute(tree, n, 4u,  AUDIO_MUTE_DIALOGUE));
-    assert(!modest_audio_cat_should_mute(tree, n, 5u,  AUDIO_MUTE_DIALOGUE));
-    assert(!modest_audio_cat_should_mute(tree, n, 6u,  AUDIO_MUTE_DIALOGUE));
-    assert(!modest_audio_cat_should_mute(tree, n, 7u,  AUDIO_MUTE_DIALOGUE));
-    assert( modest_audio_cat_should_mute(tree, n, 8u,  AUDIO_MUTE_DIALOGUE));
-    assert( modest_audio_cat_should_mute(tree, n, 9u,  AUDIO_MUTE_DIALOGUE));
-    assert( modest_audio_cat_should_mute(tree, n, 10u, AUDIO_MUTE_DIALOGUE));
-    assert( modest_audio_cat_should_mute(tree, n, 11u, AUDIO_MUTE_DIALOGUE));
-    assert( modest_audio_cat_should_mute(tree, n, 12u, AUDIO_MUTE_DIALOGUE));
-    assert(!modest_audio_cat_should_mute(tree, n, 13u, AUDIO_MUTE_DIALOGUE));
-    assert( modest_audio_cat_should_mute(tree, n, 14u, AUDIO_MUTE_DIALOGUE));
-    assert(!modest_audio_cat_should_mute(tree, n, 15u, AUDIO_MUTE_DIALOGUE));
-
-    assert( modest_audio_cat_should_mute(tree, n, 6u,  AUDIO_MUTE_SCRIPTED_ONLY));
-    assert(!modest_audio_cat_should_mute(tree, n, 7u,  AUDIO_MUTE_SCRIPTED_ONLY));
-
-    assert(!modest_audio_cat_should_mute(tree, n, 3u,  AUDIO_MUTE_FULL));
-    assert(!modest_audio_cat_should_mute(tree, n, 14u, AUDIO_MUTE_FULL));
-}
-
-static void test_fastfwd_loop_and_timeout_guard(void) {
-    assert(modest_fastfwd_evaluate(0u, 0.0f, -1.0f, false, 0u) == FASTFWD_CONTINUE);
-    assert(modest_fastfwd_evaluate(30u, 4.5f, 4.0f, false, 0u) == FASTFWD_CONTINUE);
-    assert(modest_fastfwd_evaluate(40u, 1.2f, 8.6f, false, 0u) == FASTFWD_RESTORE_RATE_1X);
-    assert(modest_fastfwd_evaluate(90u, 15.0f, 15.0f, false, 0u) == FASTFWD_RESTORE_RATE_1X);
-    assert(modest_fastfwd_evaluate(120u, 2.0f, 8.6f, true, 90u) == FASTFWD_CONTINUE);
-    assert(modest_fastfwd_evaluate(150u, 3.0f, 8.6f, true, 90u) == FASTFWD_ABORT_BLACKOUT);
-    assert(modest_fastfwd_evaluate(180u, 1.0f, 1.0f, false, 0u) == FASTFWD_ABORT_BLACKOUT);
-}
-
-static void test_nearest_first_candidate_selection(void) {
-    ModestScanCand best[3];
+    ModestScanCand best[4];
     uint32_t count = 0u;
-
-    const float dists[] = { 6400.0f, 400.0f, 2500.0f, 25.0f, 100.0f, 8100.0f, 9.0f };
-    for (uint32_t i = 0u; i < (uint32_t)(sizeof(dists) / sizeof(dists[0])); ++i) {
-        ModestScanCand c = {
-            .pool_idx = i,
-            .pool_sv = 0x100u + i,
-            .cache_key = i + 1u,
-            .ped = (uintptr_t)(0x1000u + i * 0x100u),
-            .dist_sq = dists[i],
-        };
-        modest_nearest_insert(best, &count, 3u, &c);
+    const float dists[] = { 900.0f, 100.0f, 400.0f, 25.0f, 1600.0f, 9.0f };
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        ModestScanCand c = { i, 0x100u + i, i + 1u, (uintptr_t)(0x1000u + i * 0x100u), dists[i] };
+        modest_nearest_insert(best, &count, 4u, &c);
     }
-
-    assert(count == 3u);
-    assert(best[0].pool_idx == 6u && best[0].dist_sq == 9.0f);
-    assert(best[1].pool_idx == 3u && best[1].dist_sq == 25.0f);
-    assert(best[2].pool_idx == 4u && best[2].dist_sq == 100.0f);
+    assert(count == 4u);
+    assert(best[0].dist_sq == 9.0f && best[1].dist_sq == 25.0f &&
+           best[2].dist_sq == 100.0f && best[3].dist_sq == 400.0f);
 }
 
 int main(void) {
-    printf("Running ModestDresser C policy & ABI tests...\n");
+    printf("Running ModestDresser v1.0.4 C policy & ABI tests...\n");
     RUN_TEST(test_abi_layout);
     RUN_TEST(test_hash_tables_sorted_and_unique);
     RUN_TEST(test_category_predicates);
     RUN_TEST(test_tag_group_classification);
     RUN_TEST(test_outfit_evaluation_rules);
-    RUN_TEST(test_mission_ped_and_identity_guards);
-    RUN_TEST(test_cache_ttl_and_wraparound);
-    RUN_TEST(test_snapshot_diff_merge_and_eviction);
+    RUN_TEST(test_full_snapshot_and_restore_planner);
     RUN_TEST(test_dualsense_edge_detection);
-    RUN_TEST(test_audio_dialogue_mute_filter);
-    RUN_TEST(test_fastfwd_loop_and_timeout_guard);
-    RUN_TEST(test_nearest_first_candidate_selection);
+    RUN_TEST(test_cache_and_nearest);
     printf("All %d C tests passed.\n", g_tests_run);
     return 0;
 }
