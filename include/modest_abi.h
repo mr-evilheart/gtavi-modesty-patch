@@ -7,13 +7,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MODEST_VERSION_STR         "1.0.3"
+#define MODEST_VERSION_STR         "1.0.4"
 #define MODEST_MAGIC               UINT32_C(0x4D4F4456) /* "MODV" */
 #define MODEST_ABI_VERSION         UINT32_C(1)
 
+#define MODEST_CUSTOM_BLOCK_MAX    32u
+#define MODEST_MAX_PARALLEL_JOBS   12u
+
 /* Operating modes for ModestCtrl.mode */
 typedef enum {
-    MODEST_MODE_OFF       = 0u, /* Standby / paused */
+    MODEST_MODE_OFF       = 0u, /* Standby / paused (background restores out-of-range snaps) */
     MODEST_MODE_SCAN      = 1u, /* Single-shot inspect nearest or target ped */
     MODEST_MODE_DRESS_ONE = 2u, /* Single-shot dress nearest or target ped */
     MODEST_MODE_AUTO      = 3u, /* Automatic modest dressing + content monitor */
@@ -27,6 +30,21 @@ typedef enum {
     ROMANCE_MODE_PROMPT = 1u, /* Alert on-screen; skip only when player presses R3 + Left */
     ROMANCE_MODE_AUTO   = 2u, /* Automatically skip detected romance animations */
 } ModestRomanceMode;
+
+/* Explicit nearby NPC animation handling modes for ModestCtrl.anim_mode */
+typedef enum {
+    ANIM_MODE_OFF    = 0u, /* Disabled */
+    ANIM_MODE_PROMPT = 1u, /* Alert on-screen; clear when player presses R3 + Left */
+    ANIM_MODE_AUTO   = 2u, /* Default: automatically clear explicit NPC animations */
+} ModestAnimMode;
+
+/* Custom blocklist replacement kind */
+typedef enum {
+    BLOCK_KIND_NONE = 0u,
+    BLOCK_KIND_TOP  = 1u, /* Flag item as revealing top */
+    BLOCK_KIND_BOT  = 2u, /* Flag item as revealing bottom */
+    BLOCK_KIND_FULL = 3u, /* Flag item as full-body revealing (top + bottom) */
+} ModestBlockKind;
 
 /* Audio mute modes during screen hide / blackout (ModestCtrl.audio_mute_mode) */
 typedef enum {
@@ -103,10 +121,17 @@ typedef struct {
 } CustomItem;
 
 typedef struct {
+    uint32_t item_hash;
+    uint32_t cat_hash;
+    uint32_t kind;   /* ModestBlockKind */
+    uint32_t flags;
+} CustomBlockEntry;
+
+typedef struct {
     uint32_t magic;                      /* 0x000: MODEST_MAGIC ("MODV") */
     volatile uint32_t mode;              /* 0x004: ModestMode */
     volatile uint32_t strict;            /* 0x008: MODEST_STRICT_* bitmask */
-    volatile uint32_t radius_sq;         /* 0x00c: squared scan radius in meters (default 90^2 = 8100) */
+    volatile uint32_t radius_sq;         /* 0x00c: squared scan radius in meters (default 150^2 = 22500) */
 
     volatile uint64_t target_ped;        /* 0x010: optional CPed* for single-shot modes */
 
@@ -159,7 +184,16 @@ typedef struct {
     volatile uint32_t romance_mode;      /* 0x418: ModestRomanceMode */
     volatile uint32_t romance_alerted;   /* 0x41c: count of Jason & Lucia romance anims alerted */
     volatile uint32_t romance_skipped;   /* 0x420: count of Jason & Lucia romance anims skipped */
-    uint32_t reserved2;                  /* 0x424: explicit 8-byte alignment tail */
+    uint32_t reserved2;                  /* 0x424: alignment before v1.0.4 extensions */
+
+    /* ---- v1.0.4 Web Mod Menu & Custom Blocklist extensions (0x428..0x63f) ---- */
+    volatile uint32_t male_modest_en;    /* 0x428: 1=dress nude/underwear/thong male NPCs & Jason */
+    volatile uint32_t anim_mode;         /* 0x42c: ModestAnimMode (0=OFF, 1=PROMPT, 2=AUTO) */
+    volatile uint32_t parallel_jobs;     /* 0x430: concurrent dress & restore jobs (1..12, default 4) */
+    volatile uint32_t block_count;       /* 0x434: entries in custom_block[] (0..32) */
+    CustomBlockEntry custom_block[MODEST_CUSTOM_BLOCK_MAX]; /* 0x438..0x637 */
+    volatile uint32_t block_seq;         /* 0x638: bumped by daemon when custom_block changes */
+    uint32_t reserved3;                  /* 0x63c: 8-byte alignment tail */
 } ModestCtrl;
 
 _Static_assert(offsetof(ModestCtrl, magic) == 0x000, "ModestCtrl.magic offset mismatch");
@@ -172,4 +206,7 @@ _Static_assert(offsetof(ModestCtrl, abi_version) == 0x3e8, "ModestCtrl.abi_versi
 _Static_assert(offsetof(ModestCtrl, audio_mute_mode) == 0x3ec, "ModestCtrl.audio_mute_mode offset mismatch");
 _Static_assert(offsetof(ModestCtrl, last_toast_id) == 0x3f4, "ModestCtrl.last_toast_id offset mismatch");
 _Static_assert(offsetof(ModestCtrl, romance_mode) == 0x418, "ModestCtrl.romance_mode offset mismatch");
-_Static_assert(sizeof(ModestCtrl) == 0x428, "ModestCtrl size mismatch");
+_Static_assert(offsetof(ModestCtrl, male_modest_en) == 0x428, "ModestCtrl.male_modest_en offset mismatch");
+_Static_assert(offsetof(ModestCtrl, parallel_jobs) == 0x430, "ModestCtrl.parallel_jobs offset mismatch");
+_Static_assert(offsetof(ModestCtrl, custom_block) == 0x438, "ModestCtrl.custom_block offset mismatch");
+_Static_assert(sizeof(ModestCtrl) == 0x640, "ModestCtrl size mismatch");
