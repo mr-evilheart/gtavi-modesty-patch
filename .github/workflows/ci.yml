@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -42,3 +43,9 @@ jobs:
           SDK_DIR=$(find /tmp/sdk -maxdepth 2 -type d -name "ps5-payload-sdk" | head -n 1)
           make elf PS5_PAYLOAD_SDK="$SDK_DIR"
           make test-py
+
+      - name: Upload compiled ModestDresser.elf
+        uses: actions/upload-artifact@v4
+        with:
+          name: ModestDresser-PS5-ELF
+          path: build/ModestDresser.elf
