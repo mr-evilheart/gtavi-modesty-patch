@@ -64,13 +64,34 @@ int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
 
 #define SINGLETON_PORT    7449u
 
+typedef enum {
+    PID_HEALTH_UNKNOWN = 0,
+    PID_HEALTH_ALIVE   = 1,
+    PID_HEALTH_DEAD    = 2,
+} PidHealth;
+
+typedef enum {
+    EBOOT_READ_FAIL    = 0,
+    EBOOT_SIG_MISMATCH = 1,
+    EBOOT_MATCH        = 2,
+} EbootCheckResult;
+
 static uint8_t g_hook_img[HOOK_IMAGE_SIZE];
+static uint32_t g_diag_notified_pid = 0;
+static uint32_t g_diag_notified_code = 0;
 
 static void notify(const char *msg) {
     notify_request_t req;
     memset(&req, 0, sizeof(req));
     snprintf(req.message, sizeof(req.message), "%s", msg);
     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+}
+
+static void notify_diag_once(uint32_t pid, uint32_t code, const char *msg) {
+    if (g_diag_notified_pid == pid && g_diag_notified_code == code) return;
+    g_diag_notified_pid = pid;
+    g_diag_notified_code = code;
+    notify(msg);
 }
 
 static bool send_all(int fd, const void *buf, size_t n) {
@@ -106,7 +127,7 @@ static int dbg_connect(void) {
     if (fd < 0) return -1;
 
     struct timeval tv;
-    tv.tv_sec = 3;
+    tv.tv_sec = 5;
     tv.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -135,7 +156,7 @@ static bool dbg_status_ok(int fd) {
     return recv_all(fd, &st, 4) && st == WIRE_SUCCESS;
 }
 
-static bool is_gtavi_eboot(uint32_t pid);
+static EbootCheckResult check_gtavi_eboot(uint32_t pid);
 
 static int32_t dbg_find_gtavi_pid(void) {
     int fd = dbg_connect();
@@ -158,9 +179,29 @@ static int32_t dbg_find_gtavi_pid(void) {
         }
     }
     close(fd);
+
+    EbootCheckResult last_err = EBOOT_READ_FAIL;
+    uint32_t last_pid = 0;
     for (int i = n_cands - 1; i >= 0; --i) {
-        if (is_gtavi_eboot((uint32_t)cands[i])) {
+        uint32_t cpid = (uint32_t)cands[i];
+        EbootCheckResult r = check_gtavi_eboot(cpid);
+        if (r == EBOOT_MATCH) {
             return cands[i];
+        }
+        if (last_pid == 0) {
+            last_pid = cpid;
+            last_err = r;
+        }
+    }
+    if (last_pid != 0) {
+        if (last_err == EBOOT_READ_FAIL) {
+            notify_diag_once(last_pid, 10u,
+                             "ModestDresser: eboot.bin found, cannot read 0x0707c550\n"
+                             "Use kstuff-ng-p2k to disable ASLR on FW 14.xx");
+        } else {
+            notify_diag_once(last_pid, 11u,
+                             "ModestDresser: eboot.bin signature mismatch\n"
+                             "Check ASLR (kstuff-ng-p2k) or GTA VI v01.002.001");
         }
     }
     return -1;
@@ -174,6 +215,7 @@ static int32_t find_gtavi_pid(void) {
         if (buf) {
             int32_t matched_ppsa = -1;
             int32_t fallback_eboot = -1;
+            bool saw_ppsa = false;
             if (sysctl(mib, 4, buf, &buf_size, NULL, 0) == 0) {
                 for (uint8_t *p = buf; p + sizeof(int) <= buf + buf_size; ) {
                     const struct kinfo_proc *ki = (const struct kinfo_proc *)p;
@@ -184,12 +226,22 @@ static int32_t find_gtavi_pid(void) {
                         memset(&info, 0, sizeof(info));
                         if (sceKernelGetAppInfo(ki->ki_pid, &info) == 0 &&
                             strncmp(info.title_id, GTAVI_TITLE_ID, 9) == 0) {
-                            if (is_gtavi_eboot(cpid)) {
+                            saw_ppsa = true;
+                            EbootCheckResult r = check_gtavi_eboot(cpid);
+                            if (r == EBOOT_MATCH) {
                                 matched_ppsa = (int32_t)cpid;
                                 break;
                             }
-                        }
-                        if (fallback_eboot < 0 && is_gtavi_eboot(cpid)) {
+                            if (r == EBOOT_READ_FAIL) {
+                                notify_diag_once(cpid, 10u,
+                                                 "ModestDresser: PPSA38500 found, cannot read 0x0707c550\n"
+                                                 "Use kstuff-ng-p2k to disable ASLR on FW 14.xx");
+                            } else {
+                                notify_diag_once(cpid, 11u,
+                                                 "ModestDresser: PPSA38500 signature mismatch\n"
+                                                 "Check ASLR (kstuff-ng-p2k) or GTA VI v01.002.001");
+                            }
+                        } else if (fallback_eboot < 0 && check_gtavi_eboot(cpid) == EBOOT_MATCH) {
                             fallback_eboot = (int32_t)cpid;
                         }
                     }
@@ -199,6 +251,7 @@ static int32_t find_gtavi_pid(void) {
             free(buf);
             if (matched_ppsa > 0) return matched_ppsa;
             if (fallback_eboot > 0) return fallback_eboot;
+            if (saw_ppsa) return -1;
         }
     }
     return dbg_find_gtavi_pid();
@@ -267,7 +320,7 @@ static bool dbg_protect(uint32_t pid, uint64_t addr, uint64_t len, uint32_t prot
     return ok;
 }
 
-/* Kernel sysctl liveness guard: never issue mdbg_copyout against a dying/stopped PID */
+/* Kernel sysctl liveness guard: never issue mdbg_copyout/in against a dying/stopped PID */
 static bool kinfo_is_healthy(const struct kinfo_proc *ki, uint32_t pid) {
     if ((uint32_t)ki->ki_pid != pid) return false;
     if (ki->ki_stat == SZOMB || ki->ki_stat == SSTOP || ki->ki_stat == SIDL) return false;
@@ -275,8 +328,8 @@ static bool kinfo_is_healthy(const struct kinfo_proc *ki, uint32_t pid) {
     return true;
 }
 
-static bool is_pid_alive_healthy(uint32_t pid) {
-    if (pid == 0) return false;
+static PidHealth check_pid_health(uint32_t pid) {
+    if (pid == 0) return PID_HEALTH_DEAD;
     const size_t min_sz = offsetof(struct kinfo_proc, ki_comm);
 
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
@@ -284,12 +337,15 @@ static bool is_pid_alive_healthy(uint32_t pid) {
     if (sysctl(mib, 4, NULL, &sz, NULL, 0) == 0 && sz >= min_sz && sz < (4u << 20)) {
         uint8_t *buf = (uint8_t *)malloc(sz);
         if (buf) {
-            bool ok = false;
+            PidHealth res = PID_HEALTH_UNKNOWN;
             if (sysctl(mib, 4, buf, &sz, NULL, 0) == 0 && sz >= min_sz) {
-                ok = kinfo_is_healthy((const struct kinfo_proc *)buf, pid);
+                const struct kinfo_proc *ki = (const struct kinfo_proc *)buf;
+                if ((uint32_t)ki->ki_pid == pid) {
+                    res = kinfo_is_healthy(ki, pid) ? PID_HEALTH_ALIVE : PID_HEALTH_DEAD;
+                }
             }
             free(buf);
-            return ok;
+            if (res != PID_HEALTH_UNKNOWN) return res;
         }
     }
 
@@ -298,45 +354,58 @@ static bool is_pid_alive_healthy(uint32_t pid) {
     if (sysctl(mib_all, 4, NULL, &sz, NULL, 0) == 0 && sz > 0 && sz < (4u << 20)) {
         uint8_t *buf = (uint8_t *)malloc(sz);
         if (buf) {
-            bool ok = false;
+            PidHealth res = PID_HEALTH_UNKNOWN;
             if (sysctl(mib_all, 4, buf, &sz, NULL, 0) == 0) {
                 for (uint8_t *p = buf; p + sizeof(int) <= buf + sz; ) {
                     const struct kinfo_proc *ki = (const struct kinfo_proc *)p;
                     if (ki->ki_structsize <= 0) break;
                     if ((uint32_t)ki->ki_pid == pid) {
-                        ok = kinfo_is_healthy(ki, pid);
+                        res = kinfo_is_healthy(ki, pid) ? PID_HEALTH_ALIVE : PID_HEALTH_DEAD;
                         break;
                     }
                     p += ki->ki_structsize;
                 }
             }
             free(buf);
-            return ok;
+            return res;
         }
     }
-    return false;
+    return PID_HEALTH_UNKNOWN;
 }
 
 static bool proc_read(uint32_t pid, uint64_t addr, void *out, uint32_t len) {
-    if (!is_pid_alive_healthy(pid)) return false;
+    PidHealth h = check_pid_health(pid);
+    if (h == PID_HEALTH_DEAD) return false;
     if (dbg_read(pid, addr, out, len)) return true;
-    if (!is_pid_alive_healthy(pid)) return false;
+    if (h != PID_HEALTH_ALIVE) return false;
     return mdbg_copyout((pid_t)pid, (intptr_t)addr, out, (size_t)len) == 0;
 }
 
 static bool proc_write(uint32_t pid, uint64_t addr, const void *data, uint32_t len) {
-    if (!is_pid_alive_healthy(pid)) return false;
-    if (mdbg_copyin((pid_t)pid, data, (intptr_t)addr, (size_t)len) == 0) return true;
-    return dbg_write(pid, addr, data, len);
+    PidHealth h = check_pid_health(pid);
+    if (h == PID_HEALTH_DEAD) return false;
+    if (dbg_write(pid, addr, data, len)) return true;
+    if (h != PID_HEALTH_ALIVE) return false;
+    return mdbg_copyin((pid_t)pid, data, (intptr_t)addr, (size_t)len) == 0;
 }
 
-static bool is_gtavi_eboot(uint32_t pid) {
+static EbootCheckResult check_gtavi_eboot(uint32_t pid) {
     static const uint8_t kSig[11] = {
         0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x83, 0x7f, 0x10, 0x00
     };
     uint8_t got[11];
-    if (!proc_read(pid, GTAVI_PROLOGUE_ADDR, got, sizeof(got))) return false;
-    return memcmp(got, kSig, sizeof(kSig)) == 0;
+    if (!proc_read(pid, GTAVI_PROLOGUE_ADDR, got, sizeof(got))) {
+        klog_printf("[ModestDresser] pid=%u read failed at 0x%lx\n",
+                    pid, (unsigned long)GTAVI_PROLOGUE_ADDR);
+        return EBOOT_READ_FAIL;
+    }
+    if (memcmp(got, kSig, sizeof(kSig)) != 0) {
+        klog_printf("[ModestDresser] pid=%u sig mismatch at 0x%lx: %02x %02x %02x %02x\n",
+                    pid, (unsigned long)GTAVI_PROLOGUE_ADDR,
+                    got[0], got[1], got[2], got[3]);
+        return EBOOT_SIG_MISMATCH;
+    }
+    return EBOOT_MATCH;
 }
 
 static bool is_valid_heap_ptr(uint64_t p) {
@@ -344,11 +413,6 @@ static bool is_valid_heap_ptr(uint64_t p) {
 }
 
 static bool is_story_loaded(uint32_t pid) {
-    /*
-     * Never inject during initial boot/loading (when local_ped points to the
-     * early-boot dummy at (0,0,1) and IS_LOADING is non-zero). Calling ps5debug-NG
-     * alloc/ptrace during initial boot can wedge GTA VI's world load.
-     */
     uint32_t is_loading = 1u;
     if (!proc_read(pid, GAME_IS_LOADING_FLAG, &is_loading, 4) || is_loading != 0u) {
         return false;
@@ -370,6 +434,7 @@ static bool attach_or_inject(uint32_t pid, uint64_t *out_ctrl, bool *out_reattac
     *out_reattached = false;
     if (!proc_read(pid, GTAVI_HOOK_CALL_ADDR, cur, 5)) {
         klog_printf("[ModestDresser] failed to read hook site in pid=%u\n", pid);
+        notify_diag_once(pid, 1u, "ModestDresser: failed reading hook site in GTA VI");
         return false;
     }
 
@@ -378,13 +443,14 @@ static bool attach_or_inject(uint32_t pid, uint64_t *out_ctrl, bool *out_reattac
     if (memcmp(cur, kOrigCall, 5) != 0) {
         if (cur[0] != 0xe8) {
             klog_printf("[ModestDresser] unexpected opcode 0x%02x at hook site\n", cur[0]);
+            notify_diag_once(pid, 8u, "ModestDresser: unexpected instruction at PLAYER_ID hook site");
             return false;
         }
         int32_t rel = 0;
         memcpy(&rel, cur + 1, 4);
         uint64_t target = (uint64_t)((int64_t)(GTAVI_HOOK_CALL_ADDR + 5) + (int64_t)rel);
         uint32_t magic = 0;
-        if (target >= 0x4000ULL && target <= 0x80400000ULL &&
+        if (target >= 0x4000ULL && target <= 0x8707c56eULL &&
             proc_read(pid, target + HOOK_CTRL_OFF + offsetof(ModestCtrl, magic), &magic, 4) &&
             magic == MODEST_MAGIC) {
             uint64_t ctrl = target + HOOK_CTRL_OFF;
@@ -410,47 +476,67 @@ static bool attach_or_inject(uint32_t pid, uint64_t *out_ctrl, bool *out_reattac
     uint64_t base = 0;
     if (!dbg_alloc(pid, HOOK_IMAGE_SIZE, &base)) {
         klog_printf("[ModestDresser] ps5debug-NG alloc failed (waiting for ps5debug-NG on :744?)\n");
+        notify_diag_once(pid, 2u, "ModestDresser: ps5debug-NG alloc failed on :744\nEnsure ps5debug-NG v1.3.4+ is running");
         return false;
     }
-    if (base < 0x4000ULL || base > 0x80400000ULL) {
-        klog_printf("[ModestDresser] invalid alloc base=0x%lx\n", (unsigned long)base);
+
+    int64_t rel_tramp64 = (int64_t)base - (int64_t)(GTAVI_HOOK_CALL_ADDR + 5);
+    if (base < 0x4000ULL || rel_tramp64 < -0x80000000LL || rel_tramp64 > 0x7FFFFFFFLL) {
+        klog_printf("[ModestDresser] alloc base=0x%lx out of rel32 range from 0x%lx\n",
+                    (unsigned long)base, (unsigned long)(GTAVI_HOOK_CALL_ADDR + 5));
+        char msg[160];
+        snprintf(msg, sizeof(msg), "ModestDresser: alloc 0x%lx out of 2GB hook range", (unsigned long)base);
+        notify_diag_once(pid, 3u, msg);
         return false;
     }
+
     if (!dbg_protect(pid, base, HOOK_IMAGE_SIZE, 7) &&
         kernel_mprotect((pid_t)pid, (intptr_t)base, HOOK_IMAGE_SIZE, 7) != 0) {
         klog_printf("[ModestDresser] protect RWX failed at 0x%lx\n", (unsigned long)base);
+        notify_diag_once(pid, 4u, "ModestDresser: RWX memory protect failed");
         return false;
     }
 
     memset(g_hook_img, 0, HOOK_IMAGE_SIZE);
     memcpy(g_hook_img, kHookBlob, HOOK_BLOB_LEN);
 
-    int64_t rel_orig64 = (int64_t)chain_target - (int64_t)(base + 0x0d);
-    if (rel_orig64 < -0x80000000LL || rel_orig64 > 0x7FFFFFFFLL) return false;
-    int32_t rel_orig = (int32_t)rel_orig64;
     uint64_t tick_addr = base + HOOK_TICK_OFF;
 
-    static const uint8_t kTrampHead[9] = { 0x57, 0xff, 0x15, 0x09, 0x00, 0x00, 0x00, 0x5f, 0xe9 };
-    memcpy(g_hook_img + 0x00, kTrampHead, 9);
-    memcpy(g_hook_img + 0x09, &rel_orig, 4);
-    g_hook_img[0x0d] = 0x90;
-    g_hook_img[0x0e] = 0x90;
-    g_hook_img[0x0f] = 0x90;
+    /*
+     * 32-byte (0x20) position-independent trampoline with 64-bit indirect jump:
+     *   +0x00: 57                push rdi
+     *   +0x01: ff 15 09 00 00 00 call qword ptr [rip + 9]  -> [base + 0x10] (tick_addr)
+     *   +0x07: 5f                pop rdi
+     *   +0x08: ff 25 0a 00 00 00 jmp  qword ptr [rip + 10] -> [base + 0x18] (chain_target)
+     *   +0x0e: 90 90             nop; nop
+     *   +0x10: uint64_t tick_addr
+     *   +0x18: uint64_t chain_target
+     */
+    static const uint8_t kTrampCode[16] = {
+        0x57,
+        0xff, 0x15, 0x09, 0x00, 0x00, 0x00,
+        0x5f,
+        0xff, 0x25, 0x0a, 0x00, 0x00, 0x00,
+        0x90, 0x90
+    };
+    memcpy(g_hook_img + 0x00, kTrampCode, sizeof(kTrampCode));
     memcpy(g_hook_img + 0x10, &tick_addr, 8);
+    memcpy(g_hook_img + 0x18, &chain_target, 8);
 
     if (!proc_write(pid, base, g_hook_img, HOOK_IMAGE_SIZE)) {
         klog_printf("[ModestDresser] failed writing %u KiB hook image at 0x%lx\n",
                     (unsigned)(HOOK_IMAGE_SIZE >> 10), (unsigned long)base);
+        notify_diag_once(pid, 5u, "ModestDresser: failed writing hook image into GTA VI");
         return false;
     }
 
-    int64_t rel_tramp64 = (int64_t)base - (int64_t)(GTAVI_HOOK_CALL_ADDR + 5);
-    if (rel_tramp64 < -0x80000000LL || rel_tramp64 > 0x7FFFFFFFLL) return false;
     int32_t rel_tramp = (int32_t)rel_tramp64;
-
     if (!dbg_write(pid, GTAVI_HOOK_CALL_ADDR + 1, &rel_tramp, 4) &&
         !proc_write(pid, GTAVI_HOOK_CALL_ADDR + 1, &rel_tramp, 4)) {
         klog_printf("[ModestDresser] failed patching PLAYER_ID call rel32\n");
+        notify_diag_once(pid, 6u,
+                         "ModestDresser: failed patching PLAYER_ID .text\n"
+                         "(Check kstuff-ng-p2k 14.xx support)");
         return false;
     }
 
@@ -466,6 +552,7 @@ static bool attach_or_inject(uint32_t pid, uint64_t *out_ctrl, bool *out_reattac
     uint32_t magic = 0;
     if (!proc_read(pid, ctrl + offsetof(ModestCtrl, magic), &magic, 4) || magic != MODEST_MAGIC) {
         klog_printf("[ModestDresser] hook magic verify failed at 0x%lx\n", (unsigned long)base);
+        notify_diag_once(pid, 7u, "ModestDresser: hook injected but verify failed");
         return false;
     }
 
@@ -503,7 +590,7 @@ static void dispatch_toast(uint32_t toast_id, uint32_t mode) {
             notify("Modest Mode: ON");
             break;
         case TOAST_MODEST_OFF:
-            notify("Modest Mode: OFF");
+            notify("Modest Mode: OFF (restoring outfits)");
             break;
         case TOAST_SCENE_SKIP_PROMPT:
             notify("Modest Mode: Mature scene detected\nPress R3 + D-pad Left to skip");
@@ -547,6 +634,12 @@ static void dispatch_toast(uint32_t toast_id, uint32_t mode) {
         case TOAST_ROMANCE_MODE_OFF:
             notify("Romance Skip: OFF");
             break;
+        case TOAST_STRICT_DEFAULT:
+            notify("Strictness: Default (Strict 1)\nKeeps ordinary shorts & skirts");
+            break;
+        case TOAST_STRICT_HIGH:
+            notify("Strictness: High (Strict 3)\nCovers all female shorts & skirts");
+            break;
         default:
             notify(mode == MODEST_MODE_AUTO ? "Modest Mode: ON" : "Modest Mode: OFF");
             break;
@@ -568,7 +661,7 @@ int main(void) {
         return 0;
     }
 
-    notify("ModestDresser v" MODEST_VERSION_STR " ready\nL3+Down=Modest | R3+Left=Skip/Hide | R3+Down=Romance");
+    notify("ModestDresser v" MODEST_VERSION_STR " ready\nL3+Down=Modest | R3+Left=Skip/Hide | R3+Down=Romance | R3+Right=Strict");
 
     uint32_t attached_pid = 0;
     uint32_t seen_pid = 0;
@@ -597,6 +690,8 @@ int main(void) {
                     if (attach_or_inject((uint32_t)pid, &ctrl, &reattached)) {
                         attached_pid = (uint32_t)pid;
                         ctrl_addr = ctrl;
+                        g_diag_notified_pid = 0;
+                        g_diag_notified_code = 0;
                         uint32_t seq = 0, mode = MODEST_MODE_AUTO;
                         if (proc_read(attached_pid, ctrl_addr, &ctrl_snap, sizeof(ctrl_snap))) {
                             mode = ctrl_snap.mode;
@@ -608,7 +703,7 @@ int main(void) {
                                     reattached ? "re-attached" : "injected");
                         if (mode == MODEST_MODE_AUTO) {
                             notify("ModestDresser v" MODEST_VERSION_STR " active in GTA VI!\n"
-                                   "L3+Down=Modest | R3+Left=Skip/Hide | R3+Down=Romance");
+                                   "L3+Down=Modest | R3+Left=Skip/Hide | R3+Down=Romance | R3+Right=Strict");
                         } else {
                             notify("ModestDresser v" MODEST_VERSION_STR " attached (Standby)\n"
                                    "L3 + D-pad Down = Resume");
@@ -625,7 +720,7 @@ int main(void) {
             }
             usleep(2000000);
         } else {
-            if (!is_pid_alive_healthy(attached_pid) ||
+            if (check_pid_health(attached_pid) == PID_HEALTH_DEAD ||
                 !dbg_read(attached_pid, ctrl_addr, &ctrl_snap, sizeof(ctrl_snap))) {
                 klog_printf("[ModestDresser] detached from pid=%u (game exited or stopped)\n", attached_pid);
                 attached_pid = 0;
