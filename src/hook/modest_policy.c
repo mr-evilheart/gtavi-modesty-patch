@@ -1,6 +1,6 @@
 /*
- * Freestanding modesty policy, wardrobe classification, snapshot diff/merge,
- * ring cache, mission-ped guard, and DualSense edge-detection implementation.
+ * Freestanding modesty policy, wardrobe classification, full-outfit snapshot
+ * restore planner, ring cache, mission-ped guard, and DualSense edge detection.
  */
 #include "modest_policy.h"
 
@@ -86,22 +86,44 @@ uint32_t modest_classify_tag_groups(const WdTagGroup *groups, uint16_t group_cou
             uint32_t v = vals[j];
             if (v == TAG_SWIM || v == TAG_SWIMMING) {
                 bits |= 4u;
-                /* Mark swim shorts/trunks so males can wear swim trunks while females still flag swimwear */
                 if (cat == CAT_SHORTS) bits |= 8u;
             } else if (v == TAG_BIKINI ||
                        v == TAG_ROMPER || v == TAG_PLAY_SUIT || v == TAG_BODYSUIT ||
                        v == TAG_BONDAGE || v == TAG_TEDDY || v == TAG_STRIP ||
                        v == TAG_PAJAMA || v == TAG_ROBE || v == TAG_SHOWER) {
                 bits |= 4u;
+            } else if (v == TAG_MESH || v == TAG_SHEER || v == TAG_FISHNET ||
+                       v == TAG_LACE || v == TAG_TRANSPARENT ||
+                       v == TAG_SEETHROUGH || v == TAG_SEE_THROUGH ||
+                       v == TAG_CUTOUT || v == TAG_CUT_OUT) {
+                if (cat == CAT_DRESSES || cat == CAT_FULL_BODY || cat == CAT_COSTUME) {
+                    bits |= 3u;
+                } else if (cat == CAT_PANTS || cat == CAT_SHORTS || cat == CAT_SKIRTS ||
+                           cat == CAT_UNDERWEAR) {
+                    bits |= 2u;
+                } else {
+                    bits |= 1u;
+                }
             } else if (v == TAG_LINGERIE || v == TAG_CORSET || v == TAG_HALTER ||
-                       v == TAG_PLUNGE || v == TAG_STRAPLESS || v == TAG_OFF_SHOULDER) {
+                       v == TAG_HALTER_TOP || v == TAG_PLUNGE || v == TAG_STRAPLESS ||
+                       v == TAG_OFF_SHOULDER || v == TAG_LOWCUT || v == TAG_LOW_CUT ||
+                       v == TAG_BRALETTE || v == TAG_BANDEAU || v == TAG_BACKLESS ||
+                       v == TAG_BUSTIER || v == TAG_CAMISOLE || v == TAG_CHEMISE ||
+                       v == TAG_BABYDOLL || v == TAG_PASTIES || v == TAG_TOPLESS ||
+                       v == TAG_MIDRIFF || v == TAG_TUBE_TOP) {
                 bits |= 1u;
             } else if (v == TAG_TUBE) {
                 if (cat == CAT_SKIRTS) bits |= 2u;
                 else bits |= 1u;
-            } else if (v == TAG_THONG || v == TAG_GSTRING || v == TAG_BRIEFS || v == TAG_TIGHTS) {
+            } else if (v == TAG_THONG || v == TAG_GSTRING || v == TAG_G_STRING ||
+                       v == TAG_BRIEFS || v == TAG_TIGHTS) {
                 bits |= 2u;
-            } else if ((strict & MODEST_STRICT_CROPS_TANKS) && (v == TAG_CROP || v == TAG_CROPPED)) {
+            } else if (v == TAG_MICRO) {
+                if (cat == CAT_DRESSES || cat == CAT_FULL_BODY) bits |= 3u;
+                else if (cat == CAT_SKIRTS || cat == CAT_SHORTS || cat == CAT_UNDERWEAR) bits |= 2u;
+                else bits |= 1u;
+            } else if ((strict & MODEST_STRICT_CROPS_TANKS) &&
+                       (v == TAG_CROP || v == TAG_CROPPED || v == TAG_CROP_TOP)) {
                 if (cat != CAT_PANTS && cat != CAT_BASE_BOTTOMS) bits |= 1u;
             } else if ((strict & MODEST_STRICT_CROPS_TANKS) && v == TAG_MINI) {
                 if (cat == CAT_DRESSES) bits |= 3u;
@@ -110,6 +132,17 @@ uint32_t modest_classify_tag_groups(const WdTagGroup *groups, uint16_t group_cou
         }
     }
     return bits;
+}
+
+static uint32_t lookup_custom_block(const CustomBlockEntry *list, uint32_t n, uint32_t item_hash) {
+    if (!list || n == 0u || item_hash == 0u) return BLOCK_KIND_NONE;
+    if (n > MODEST_CUSTOM_BLOCK_MAX) n = MODEST_CUSTOM_BLOCK_MAX;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (list[i].item_hash == item_hash && list[i].kind != BLOCK_KIND_NONE) {
+            return list[i].kind;
+        }
+    }
+    return BLOCK_KIND_NONE;
 }
 
 void modest_evaluate_outfit(const OutfitEvalInput *in, OutfitEvalResult *out) {
@@ -123,13 +156,15 @@ void modest_evaluate_outfit(const OutfitEvalInput *in, OutfitEvalResult *out) {
     bool has_s_top = false;
     bool has_s_bot = false;
     bool has_sw = false;
+    bool force_block_top = false;
+    bool force_block_bot = false;
     bool is_male_item = false;
     bool is_female_item = false;
     bool has_lucia_headwrap = false;
 
     uint32_t n = in->item_count;
 
-    /* Pass 1: resolve ped gender first so male-vs-female bottom rules are exact */
+    /* Pass 1: resolve gender & identity hashes */
     if (in->items && n >= 1u && n <= 255u) {
         for (uint32_t i = 0; i < n; ++i) {
             uint32_t ih = in->items[i].item_hash;
@@ -155,31 +190,28 @@ void modest_evaluate_outfit(const OutfitEvalInput *in, OutfitEvalResult *out) {
                       (in->model_m204 == MODEL_FEMALE_204) ||
                       (in->model_m208 == MODEL_FEMALE_208));
 
-    /* Pass 2: evaluate worn items */
+    /* Pass 2: evaluate worn items + custom blocklist */
     if (in->items && n >= 1u && n <= 255u) {
         for (uint32_t i = 0; i < n; ++i) {
             uint32_t ih = in->items[i].item_hash;
             uint32_t ch = in->items[i].cat_hash;
             uint32_t tags = in->items[i].tag_bits;
+            uint32_t blk = lookup_custom_block(in->custom_block, in->custom_block_count, ih);
 
             if (is_male) {
-                /*
-                 * Male bottoms-only rule:
-                 *   - Pants, full-body outfits, regular shorts, and swim trunks are allowed
-                 *     (even under strict == 3, which applies to female shorts/skirts only).
-                 *   - Underwear, base bottom layer, speedos/swimsuits, thongs, briefs,
-                 *     g-strings, bikini/shower bottoms are flagged & removed when exposed.
-                 */
                 bool is_swim_trunks = (ch == CAT_SHORTS) && ((tags & 8u) != 0u) && ((tags & 2u) == 0u);
                 bool male_bad_bot = (ch == CAT_UNDERWEAR || ch == CAT_BASE_BOTTOMS ||
                                      ch == CAT_SWIMSUITS || ch == CAT_BODYSUIT ||
                                      ch == CAT_LINGERIE ||
+                                     blk == BLOCK_KIND_BOT || blk == BLOCK_KIND_FULL ||
                                      ((tags & 2u) != 0u) ||
                                      (((tags & 4u) != 0u) && !is_swim_trunks));
 
                 if (male_bad_bot) {
                     has_s_bot = true;
-                    if (out->rem_n < MODEST_MAX_REM_LIST) {
+                    if (blk == BLOCK_KIND_BOT || blk == BLOCK_KIND_FULL) force_block_bot = true;
+                    /* Never strip CAT_BASE_BOTTOMS anatomy underlayer; let shorts cover it naturally */
+                    if (ch != CAT_BASE_BOTTOMS && out->rem_n < MODEST_MAX_REM_LIST) {
                         out->rem_list[out->rem_n++] = ih;
                     }
                 } else if (modest_is_modest_bot(ch)) {
@@ -190,9 +222,15 @@ void modest_evaluate_outfit(const OutfitEvalInput *in, OutfitEvalResult *out) {
                 continue;
             }
 
-            bool item_s_top = modest_is_revealing_top(ch, in->strict) || ((tags & 1u) != 0u);
-            bool item_s_bot = modest_is_revealing_bot(ch, in->strict) || ((tags & 2u) != 0u);
-            bool item_sw = modest_is_swimsuit(ch) || ((tags & 4u) != 0u);
+            bool item_s_top = modest_is_revealing_top(ch, in->strict) || ((tags & 1u) != 0u) ||
+                              (blk == BLOCK_KIND_TOP);
+            bool item_s_bot = modest_is_revealing_bot(ch, in->strict) || ((tags & 2u) != 0u) ||
+                              (blk == BLOCK_KIND_BOT);
+            bool item_sw = modest_is_swimsuit(ch) || ((tags & 4u) != 0u) ||
+                           (blk == BLOCK_KIND_FULL);
+
+            if (blk == BLOCK_KIND_TOP || blk == BLOCK_KIND_FULL) force_block_top = true;
+            if (blk == BLOCK_KIND_BOT || blk == BLOCK_KIND_FULL) force_block_bot = true;
 
             uint32_t fl = 0u;
             if (item_s_top) { has_s_top = true; fl |= 4u; }
@@ -206,7 +244,10 @@ void modest_evaluate_outfit(const OutfitEvalInput *in, OutfitEvalResult *out) {
                 has_shorts_or_skirt = true;
             }
 
-            if ((fl & (4u | 8u | 16u)) && out->rem_n < MODEST_MAX_REM_LIST) {
+            /* Never manually strip CAT_BASE_TOPS / CAT_BASE_BOTTOMS anatomy layers */
+            if ((fl & (4u | 8u | 16u)) &&
+                ch != CAT_BASE_TOPS && ch != CAT_BASE_BOTTOMS &&
+                out->rem_n < MODEST_MAX_REM_LIST) {
                 out->rem_list[out->rem_n++] = ih;
             }
         }
@@ -216,26 +257,29 @@ void modest_evaluate_outfit(const OutfitEvalInput *in, OutfitEvalResult *out) {
     bool need_bot = false;
 
     if (is_male) {
-        /* Males: bottoms only. Dress when nude or wearing exposed underwear/thong/briefs/speedo. */
-        bool has_male_coverage = has_m_bot || has_shorts_or_skirt;
-        need_top = false;
-        need_bot = !has_male_coverage;
-        if (has_male_coverage) {
-            /* Already covered by shorts/pants: do not strip any underlayer items */
+        if (!in->male_modest_en) {
+            need_top = false;
+            need_bot = false;
             out->rem_n = 0u;
+        } else {
+            bool has_male_coverage = (has_m_bot || has_shorts_or_skirt) && !force_block_bot;
+            need_top = false;
+            need_bot = !has_male_coverage;
+            if (has_male_coverage) {
+                out->rem_n = 0u;
+            }
         }
     } else {
         bool exposed_underwear = has_s_bot && !has_m_bot && !has_shorts_or_skirt;
         bool strict_shorts = ((in->strict & MODEST_STRICT_SHORTS_SKIRT) != 0u) &&
                              has_shorts_or_skirt && !has_m_bot;
 
-        /* Catch fully nude and partially nude females (missing top and/or missing bottoms) */
         bool bare_top = is_female && !has_m_top;
         bool bare_bot = is_female && !has_m_bot && !has_shorts_or_skirt;
 
-        /* Open jackets/cardigans/vests over a revealing underlayer without a closed base top still need a top. */
-        need_top = has_sw || bare_top || (has_s_top && !has_m_base_top) || (exposed_underwear && !has_m_top);
-        need_bot = has_sw || bare_bot || exposed_underwear || strict_shorts;
+        need_top = has_sw || bare_top || force_block_top ||
+                   (has_s_top && !has_m_base_top) || (exposed_underwear && !has_m_top);
+        need_bot = has_sw || bare_bot || force_block_bot || exposed_underwear || strict_shorts;
 
         if (in->is_lucia && out->orig_head && out->orig_eyes) {
             if (in->lucia_mode == LUCIA_MODE_OFF) {
@@ -299,7 +343,6 @@ void modest_check_category_coverage(const uint32_t *cats, uint32_t count,
     *has_lower = false;
     if (!cats || count == 0 || count > 255u) return;
 
-    /* Note: CAT_BASE_TOPS and CAT_BASE_BOTTOMS are naked body underlayers, NOT clothing. */
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t c = cats[i];
         if (c == CAT_DRESSES || c == CAT_FULL_BODY || c == CAT_COSTUME ||
@@ -351,48 +394,26 @@ void modest_cache_set(ModestCache *cache, uint64_t key, uint32_t now_tick, uint3
     cache->pos = (cache->pos + 1u) & (MODEST_CACHE_SIZE - 1u);
 }
 
-bool modest_snap_build_diff(const CustomItem *pre, uint32_t pre_n,
-                            const CustomItem *post, uint32_t post_n,
-                            uint32_t pool_idx, uint32_t pool_sv, bool is_lucia,
+bool modest_snap_build_full(const CustomItem *pre, uint32_t pre_n,
+                            uint32_t pool_idx, uint32_t pool_sv, bool is_protagonist,
+                            uint32_t orig_head, uint32_t orig_eyes, uint32_t orig_hair,
                             OutfitSnap *out_snap) {
-    if (!pre || !post || !out_snap || pre_n == 0 || post_n == 0) return false;
+    if (!pre || !out_snap || pre_n == 0u) return false;
 
     policy_zero(out_snap, sizeof(*out_snap));
     out_snap->active = 1u;
     out_snap->pool_idx = pool_idx;
     out_snap->pool_sv = pool_sv;
-    out_snap->is_lucia = is_lucia ? 1u : 0u;
+    out_snap->is_protagonist = is_protagonist ? 1u : 0u;
+    out_snap->orig_head = orig_head;
+    out_snap->orig_eyes = orig_eyes;
+    out_snap->orig_hair = orig_hair;
 
-    for (uint32_t i = 0; i < pre_n && out_snap->rem_n < MODEST_SNAP_MAX_REM; ++i) {
-        bool kept = false;
-        for (uint32_t j = 0; j < post_n; ++j) {
-            if (post[j].item_hash == pre[i].item_hash && post[j].var_hash == pre[i].var_hash) {
-                kept = true;
-                break;
-            }
-        }
-        if (!kept) {
-            out_snap->rem[out_snap->rem_n++] = pre[i];
-        }
+    uint32_t n = (pre_n < MODEST_SNAP_MAX_ITEMS) ? pre_n : MODEST_SNAP_MAX_ITEMS;
+    for (uint32_t i = 0u; i < n; ++i) {
+        out_snap->orig[i] = pre[i];
     }
-
-    for (uint32_t j = 0; j < post_n && out_snap->add_n < MODEST_SNAP_MAX_ADD; ++j) {
-        bool existed = false;
-        for (uint32_t i = 0; i < pre_n; ++i) {
-            if (pre[i].item_hash == post[j].item_hash) {
-                existed = true;
-                break;
-            }
-        }
-        if (!existed) {
-            out_snap->add[out_snap->add_n++] = post[j];
-        }
-    }
-
-    if (out_snap->rem_n == 0 && out_snap->add_n == 0) {
-        out_snap->active = 0u;
-        return false;
-    }
+    out_snap->orig_n = n;
     return true;
 }
 
@@ -405,53 +426,24 @@ uint32_t modest_snap_recount(const OutfitSnap *snaps, uint32_t snap_max) {
     return count;
 }
 
-void modest_snap_commit(OutfitSnap *snaps, uint32_t snap_max, uint32_t *evict_rr,
-                        OutfitSnap *pending, ModestPoolAliveFn alive_fn, void *alive_ctx) {
-    if (!snaps || !snap_max || !pending || !pending->active) return;
-    if (pending->rem_n == 0 && pending->add_n == 0) {
-        pending->active = 0u;
+void modest_snap_commit_full(OutfitSnap *snaps, uint32_t snap_max, uint32_t *evict_rr,
+                             OutfitSnap *pending, ModestPoolAliveFn alive_fn, void *alive_ctx) {
+    if (!snaps || !snap_max || !pending || !pending->active || pending->orig_n == 0u) {
+        if (pending) pending->active = 0u;
         return;
     }
 
-    /* 1. Compositional merge if this live ped already has a snapshot */
+    /* 1. If this live ped already has a saved pre-mod original snapshot, KEEP it untouched! */
     for (uint32_t i = 0; i < snap_max; ++i) {
-        OutfitSnap *s = &snaps[i];
-        if (s->active && s->pool_idx == pending->pool_idx && s->pool_sv == pending->pool_sv) {
-            for (uint32_t r = 0; r < pending->rem_n; ++r) {
-                uint32_t ih = pending->rem[r].item_hash;
-                bool was_added = false;
-                for (uint32_t k = 0; k < s->add_n; ++k) {
-                    if (s->add[k].item_hash == ih) {
-                        s->add[k] = s->add[--s->add_n];
-                        was_added = true;
-                        break;
-                    }
-                }
-                if (!was_added && s->rem_n < MODEST_SNAP_MAX_REM) {
-                    bool dup = false;
-                    for (uint32_t k = 0; k < s->rem_n; ++k) {
-                        if (s->rem[k].item_hash == ih) dup = true;
-                    }
-                    if (!dup) s->rem[s->rem_n++] = pending->rem[r];
-                }
-            }
-            for (uint32_t a = 0; a < pending->add_n && s->add_n < MODEST_SNAP_MAX_ADD; ++a) {
-                uint32_t ih = pending->add[a].item_hash;
-                bool in_orig = false;
-                for (uint32_t k = 0; k < s->rem_n; ++k) {
-                    if (s->rem[k].item_hash == ih) in_orig = true;
-                }
-                bool dup = false;
-                for (uint32_t k = 0; k < s->add_n; ++k) {
-                    if (s->add[k].item_hash == ih) dup = true;
-                }
-                if (!in_orig && !dup) s->add[s->add_n++] = pending->add[a];
-            }
+        if (snaps[i].active &&
+            snaps[i].pool_idx == pending->pool_idx &&
+            snaps[i].pool_sv == pending->pool_sv) {
             pending->active = 0u;
             return;
         }
     }
 
+    /* 2. Prefer empty slot, then dead/despawned slot, then round-robin non-protagonist eviction */
     int32_t dst = -1;
     for (uint32_t i = 0; i < snap_max; ++i) {
         if (!snaps[i].active) {
@@ -472,7 +464,7 @@ void modest_snap_commit(OutfitSnap *snaps, uint32_t snap_max, uint32_t *evict_rr
         uint32_t rr = evict_rr ? *evict_rr : 0u;
         for (uint32_t step = 0; step < snap_max; ++step) {
             uint32_t idx = (rr++) % snap_max;
-            if (!snaps[idx].is_lucia) {
+            if (!snaps[idx].is_protagonist) {
                 dst = (int32_t)idx;
                 break;
             }
@@ -485,18 +477,56 @@ void modest_snap_commit(OutfitSnap *snaps, uint32_t snap_max, uint32_t *evict_rr
     pending->active = 0u;
 }
 
+void modest_snap_plan_restore(const OutfitSnap *snap,
+                              const CustomItem *cur, uint32_t cur_n,
+                              uint32_t *out_rem, uint32_t max_rem, uint32_t *out_rem_n,
+                              CustomItem *out_add, uint32_t max_add, uint32_t *out_add_n) {
+    *out_rem_n = 0u;
+    *out_add_n = 0u;
+    if (!snap || !snap->active || snap->orig_n == 0u || !cur) return;
+
+    /* 1. Items currently on the ped that were NOT in the original outfit -> remove */
+    for (uint32_t c = 0u; c < cur_n; ++c) {
+        uint32_t ih = cur[c].item_hash;
+        if (!ih || ih == snap->orig_head || ih == snap->orig_eyes) continue;
+        bool in_orig = false;
+        for (uint32_t o = 0u; o < snap->orig_n; ++o) {
+            if (snap->orig[o].item_hash == ih) {
+                in_orig = true;
+                break;
+            }
+        }
+        if (!in_orig && *out_rem_n < max_rem) {
+            out_rem[(*out_rem_n)++] = ih;
+        }
+    }
+
+    /* 2. Original items missing from cur (or with changed variant) -> re-add with exact original var_hash */
+    for (uint32_t o = 0u; o < snap->orig_n; ++o) {
+        uint32_t ih = snap->orig[o].item_hash;
+        uint32_t vh = snap->orig[o].var_hash;
+        if (!ih) continue;
+        bool exact_present = false;
+        for (uint32_t c = 0u; c < cur_n; ++c) {
+            if (cur[c].item_hash == ih && cur[c].var_hash == vh) {
+                exact_present = true;
+                break;
+            }
+        }
+        if (!exact_present && *out_add_n < max_add) {
+            out_add[(*out_add_n)++] = snap->orig[o];
+        }
+    }
+}
+
 void modest_pad_poll_edges(const uint32_t cur_buttons[GAME_PAD_COUNT],
                            uint32_t prev_buttons[GAME_PAD_COUNT],
                            PadEdges *out_edges) {
     out_edges->modest_toggle = false;
     out_edges->content_action = false;
-    out_edges->romance_cycle = false;
-    out_edges->strict_toggle = false;
 
     const uint32_t m_act = PAD_R3 | PAD_DPAD_LEFT;
     const uint32_t m_mod = PAD_L3 | PAD_DPAD_DOWN;
-    const uint32_t m_rom = PAD_R3 | PAD_DPAD_DOWN;
-    const uint32_t m_str = PAD_R3 | PAD_DPAD_RIGHT;
 
     for (uint32_t p = 0; p < GAME_PAD_COUNT; ++p) {
         uint32_t cur = cur_buttons[p];
@@ -505,12 +535,6 @@ void modest_pad_poll_edges(const uint32_t cur_buttons[GAME_PAD_COUNT],
 
         if ((cur & m_act) == m_act && (prev & m_act) != m_act) {
             out_edges->content_action = true;
-        }
-        if ((cur & m_rom) == m_rom && (prev & m_rom) != m_rom) {
-            out_edges->romance_cycle = true;
-        }
-        if ((cur & m_str) == m_str && (prev & m_str) != m_str) {
-            out_edges->strict_toggle = true;
         }
         if ((cur & m_mod) == m_mod && (prev & m_mod) != m_mod) {
             out_edges->modest_toggle = true;

@@ -1,18 +1,17 @@
 /*
  * ModestDresser — Freestanding x86-64 PIC in-process hook for GTA VI (PS5).
  *
- * Features:
- *   1. Automatic modest dressing for ambient female NPCs (including fully nude
- *      and partially nude NPCs; skips mission NPCs, preserves head/eyes/hair,
- *      and snapshots original outfits for safe revert when toggled OFF).
- *   2. Automatic bottoms-only modest dressing for male NPCs and Jason
- *      (including Jason's shower; replaces nude/underwear/thong/briefs with
- *      verified shorts/swim trunks while leaving shirts/chests untouched).
- *   3. Optional modest presets for Lucia (guard mode or full-coverage mode).
- *   4. On-demand mature content guard (thread-safe CAnimSceneManager + scripted
- *      animation scan with HUD/PS5 alerts and R3 + Left skip/blackout+mute/clear).
- *   5. Configurable Jason & Lucia romance animation skip (R3 + Down cycles
- *      Prompt -> Auto-Skip -> OFF) and female strictness toggle (R3 + Right).
+ * v1.0.4:
+ *   1. Parallel dressing & restoring job pool (configurable 1..12, default 4).
+ *   2. Complete pre-mod wardrobe snapshots (up to 64 items per ped: head, eyes,
+ *      hair + variant, accessories, anatomy layers, clothes) with persistent
+ *      out-of-range background restore when Modest Mode is OFF.
+ *   3. Automatic modest dressing for ambient female NPCs (nude, partial,
+ *      revealing, sheer/mesh tags, plus live Custom Blocklist) and bottoms-only
+ *      modest dressing for male NPCs & Jason (including Jason's shower).
+ *   4. Configurable explicit NPC animation handling (Auto-Clear / Prompt / OFF),
+ *      mature scene monitor, selective dialogue-only blackout audio, and
+ *      romance animation skip.
  */
 #include <stdbool.h>
 #include <stddef.h>
@@ -45,17 +44,17 @@ typedef struct {
     uint8_t bytes[64];
 } WdStreamArgs;
 
-/* Exported global control block (pinned in .data, inspected by daemon/CLI) */
+/* Exported global control block (pinned in .data, inspected by daemon/Web Menu/CLI) */
 __attribute__((used, aligned(16)))
 ModestCtrl g_ctrl = {
     .magic = MODEST_MAGIC,
     .mode = MODEST_MODE_OFF,
     .strict = MODEST_STRICT_CROPS_TANKS,
-    .radius_sq = 90u * 90u,
+    .radius_sq = 150u * 150u,
     .target_ped = 0u,
-    /* Modest high-neck tops (primary shared female rig 0x23889f9d):
-       Crewneck T-Shirts, Crewneck Sweatshirt, Full-Length Pullover Hoodie */
-    .rep_top = { 0xff2bb444u, 0xa6daf966u, 0x324745adu, 0x9ddd595fu },
+    /* Non-hooded crewneck tops & sweatshirts (primary shared female rig 0x23889f9d)
+       so ambient female hairstyles are never tucked or hidden by hoods */
+    .rep_top = { 0xff2bb444u, 0xa6daf966u, 0x324745adu, 0xa6daf966u },
     /* Modest casual bottoms (primary shared female rig 0x23889f9d): Cargo Pants */
     .rep_bot = { 0x9d37f3efu, 0xe75209b5u, 0x244ef817u, 0x58d9612fu },
     .lucia_mode = LUCIA_MODE_MODEST_GUARD,
@@ -79,9 +78,17 @@ ModestCtrl g_ctrl = {
     .romance_mode = ROMANCE_MODE_PROMPT,
     .romance_alerted = 0u,
     .romance_skipped = 0u,
+    .reserved2 = 0u,
+    .male_modest_en = 1u,
+    .anim_mode = ANIM_MODE_AUTO,
+    .parallel_jobs = 4u,
+    .block_count = 0u,
+    .custom_block = { { 0 } },
+    .block_seq = 0u,
+    .reserved3 = 0u,
 };
 
-/* Secondary female rig (0x8ac8c7e2) fallback modest outfits: Hoodies + Pants */
+/* Secondary female rig (0x8ac8c7e2) fallback modest outfits */
 static const uint32_t kRepTopRig2[4] = { 0x12085186u, 0xd8e0defcu, 0x05a0b847u, 0x12085186u };
 static const uint32_t kRepBotRig2[4] = { 0xc7939f5bu, 0x21869260u, 0x3d528d85u, 0xc7939f5bu };
 
@@ -130,10 +137,11 @@ static uint32_t g_lucia_next_tick = 0;
 static uint32_t g_jason_next_tick = 0;
 static uint32_t g_prev_pad[GAME_PAD_COUNT] = { 0, 0, 0, 0 };
 static uint32_t g_toggle_cooldown = 0;
-static uint32_t g_restore_retries = 0;
+static uint32_t g_restore_idle_ticks = 0;
 static uint32_t g_transition_cooldown = 0;
+static uint32_t g_last_block_seq = 0;
 
-/* Active async appearance job */
+/* Active async appearance job (parallel pool) */
 typedef struct {
     uint32_t active;
     uint32_t handle;
@@ -153,14 +161,13 @@ typedef struct {
     uint32_t is_restore_job;
     int32_t restore_snap_idx;
     uint32_t has_pending_snap;
+    OutfitSnap pending_snap;
 } DressJob;
 
-static DressJob g_job = { 0 };
+static DressJob g_jobs[MODEST_MAX_PARALLEL_JOBS];
 static uint8_t g_zero16[16] = { 0 };
-static ModestCache g_cache = { 0 };
-static OutfitSnap g_snaps[MODEST_SNAP_MAX] = { 0 };
-static uint8_t g_snap_fail_cnt[MODEST_SNAP_MAX] = { 0 };
-static OutfitSnap g_pending_snap = { 0 };
+static ModestCache g_cache;
+static OutfitSnap g_snaps[MODEST_SNAP_MAX];
 static uint32_t g_snap_evict_rr = 0;
 
 static void zero_mem(void *p, size_t n) {
@@ -183,6 +190,49 @@ static inline bool is_mission_or_script_ped(const uint8_t *ped) {
         *(const uintptr_t *)(ped + 0x38),
         *(const uint32_t *)(ped + 0xb4),
         *(const uint8_t *)(ped + 0xb0));
+}
+
+static uint32_t get_max_jobs(void) {
+    uint32_t n = g_ctrl.parallel_jobs;
+    if (n < 1u) n = 1u;
+    if (n > MODEST_MAX_PARALLEL_JOBS) n = MODEST_MAX_PARALLEL_JOBS;
+    return n;
+}
+
+static uint32_t count_active_jobs(void) {
+    uint32_t c = 0u;
+    for (uint32_t i = 0u; i < MODEST_MAX_PARALLEL_JOBS; ++i) {
+        if (g_jobs[i].active) c++;
+    }
+    return c;
+}
+
+static DressJob *alloc_job_slot(bool allow_overflow) {
+    uint32_t lim = allow_overflow ? MODEST_MAX_PARALLEL_JOBS : get_max_jobs();
+    for (uint32_t i = 0u; i < lim; ++i) {
+        if (!g_jobs[i].active) return &g_jobs[i];
+    }
+    return NULL;
+}
+
+static bool ped_has_active_job(uint32_t pool_idx, uint32_t pool_sv) {
+    for (uint32_t i = 0u; i < MODEST_MAX_PARALLEL_JOBS; ++i) {
+        if (g_jobs[i].active && g_jobs[i].has_pool_check &&
+            g_jobs[i].pool_idx == pool_idx && g_jobs[i].pool_sv == pool_sv) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool snap_has_active_job(int32_t snap_idx) {
+    for (uint32_t i = 0u; i < MODEST_MAX_PARALLEL_JOBS; ++i) {
+        if (g_jobs[i].active && g_jobs[i].is_restore_job &&
+            g_jobs[i].restore_snap_idx == snap_idx) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* Push an instant on-screen GTA VI HUD feed notification */
@@ -274,7 +324,6 @@ static uint32_t item_skimpy_tags(uintptr_t def, uint32_t cat, uint32_t strict) {
     if (ptr < 0x100000ULL || ptr >= 0x800000000000ULL || (ptr & 7ULL) != 0) return 0u;
     if (cnt == 0 || cnt > 32u) return 0u;
 
-    /* Copy validated group headers locally so unreadable inner pointers are skipped safely */
     WdTagGroup safe_groups[32];
     const WdTagGroup *raw = (const WdTagGroup *)ptr;
     for (uint16_t k = 0; k < cnt; ++k) {
@@ -326,55 +375,26 @@ static uint32_t capture_slot_items(const uint8_t *slot, CustomItem *out, uint32_
     return n;
 }
 
-static bool snap_stage_diff(const CustomItem *pre, uint32_t pre_n, const uint8_t *slot,
-                            uint32_t pool_idx, uint32_t pool_sv, bool is_protagonist) {
-    CustomItem post[128];
-    uint32_t post_n = capture_slot_items(slot, post, 128u);
-    return modest_snap_build_diff(pre, pre_n, post, post_n, pool_idx, pool_sv, is_protagonist, &g_pending_snap);
-}
-
-static void snap_commit_pending(void) {
-    modest_snap_commit(g_snaps, MODEST_SNAP_MAX, &g_snap_evict_rr,
-                       &g_pending_snap, pool_slot_still_alive, NULL);
-    g_ctrl.snap_count = modest_snap_recount(g_snaps, MODEST_SNAP_MAX);
-}
-
-static void slot_check_coverage(const uint8_t *slot, bool *has_upper, bool *has_lower) {
-    *has_upper = false;
-    *has_lower = false;
-    uint32_t cnt = *(const uint32_t *)(slot + 0x4c);
-    const uint32_t *it = *(const uint32_t *const *)(slot + 0x50);
-    if (!it || cnt == 0 || cnt > 255u) return;
-
-    uint32_t cats[255];
-    uintptr_t (*lookup)(uintptr_t, uint32_t) = (uintptr_t (*)(uintptr_t, uint32_t))GAME_WARDROBE_ITEM_LOOKUP;
-    for (uint32_t i = 0; i < cnt; ++i) {
-        uintptr_t def = lookup(GAME_WARDROBE_REGISTRY, it[i * 2u]);
-        cats[i] = def ? *(uint32_t *)(def + 0x18) : 0u;
-    }
-    modest_check_category_coverage(cats, cnt, has_upper, has_lower);
-}
-
-/* ---- Restore snapshotted outfit (Mode 6) ---- */
 static void snap_drop(uint32_t snap_idx) {
     g_snaps[snap_idx].active = 0u;
-    g_snap_fail_cnt[snap_idx] = 0u;
+    g_snaps[snap_idx].retry_after = 0u;
     g_ctrl.snap_count = modest_snap_recount(g_snaps, MODEST_SNAP_MAX);
 }
 
-static void snap_note_transient_fail(uint32_t snap_idx) {
-    if (++g_snap_fail_cnt[snap_idx] >= 3u) {
-        snap_drop(snap_idx);
-    }
-}
-
-static bool start_restore_snap(uint32_t snap_idx) {
+/* ---- Restore full snapshotted outfit (Mode 6 & OFF background watcher) ---- */
+static bool start_restore_snap(uint32_t snap_idx, uint32_t now_tick) {
     OutfitSnap *s = &g_snaps[snap_idx];
     if (!s->active) return false;
+    if (snap_has_active_job((int32_t)snap_idx)) return false;
+    if ((int32_t)(now_tick - s->retry_after) < 0) return false;
+
     if (!pool_slot_still_alive(s->pool_idx, s->pool_sv, NULL)) {
         snap_drop(snap_idx);
         return false;
     }
+
+    DressJob *job = alloc_job_slot(false);
+    if (!job) return false;
 
     uint8_t *pool = *(uint8_t **)(uintptr_t)GAME_PED_POOL;
     uint8_t *base = *(uint8_t **)pool;
@@ -383,7 +403,8 @@ static bool start_restore_snap(uint32_t snap_idx) {
 
     EntityHandle ent = { 0, 0 };
     if (!entity_handle_safe(ped, &ent, true)) {
-        snap_note_transient_fail(snap_idx);
+        /* Keep snapshot alive; retry when ped is closer/ready */
+        s->retry_after = now_tick + 60u;
         return false;
     }
 
@@ -394,258 +415,240 @@ static bool start_restore_snap(uint32_t snap_idx) {
     uint64_t got = nat3(NATIVE_GET_PED_APPEARANCE, ent.lo, ent.hi, (uint64_t)handle);
     if (!(got & 1u)) {
         nat1(NATIVE_FREE_APPEARANCE, handle);
-        /* Do not drop immediately on transient busy slot during rapid toggles */
-        snap_note_transient_fail(snap_idx);
+        s->retry_after = now_tick + 60u;
         return false;
     }
 
-    uint32_t count = *(uint32_t *)(slot + 0x4c);
-    uint32_t *items = *(uint32_t **)(slot + 0x50);
-    uintptr_t (*lookup)(uintptr_t, uint32_t) = (uintptr_t (*)(uintptr_t, uint32_t))GAME_WARDROBE_ITEM_LOOKUP;
-    uint32_t orig_head = 0, orig_eyes = 0, orig_hair = 0;
-    if (items && count >= 1u && count <= 255u) {
-        for (uint32_t i = 0; i < count; ++i) {
-            uint32_t ih = items[i * 2u];
-            uintptr_t def = lookup(GAME_WARDROBE_REGISTRY, ih);
-            uint32_t ch = def ? *(uint32_t *)(def + 0x18) : 0u;
-            if (ch == CAT_HEADS && !orig_head) orig_head = ih;
-            if (ch == CAT_EYES && !orig_eyes) orig_eyes = ih;
-            if ((ch == CAT_HAIR_STYLES || ch == CAT_WIGS) && !orig_hair) orig_hair = ih;
-        }
+    CustomItem cur[MODEST_SNAP_MAX_ITEMS];
+    uint32_t cur_n = capture_slot_items(slot, cur, MODEST_SNAP_MAX_ITEMS);
+    if (cur_n == 0u) {
+        nat1(NATIVE_FREE_APPEARANCE, handle);
+        s->retry_after = now_tick + 60u;
+        return false;
     }
-    if (!orig_head || !orig_eyes) {
+
+    uint32_t rem_list[MODEST_SNAP_MAX_ITEMS];
+    uint32_t rem_n = 0u;
+    CustomItem add_list[MODEST_SNAP_MAX_ITEMS];
+    uint32_t add_n = 0u;
+    modest_snap_plan_restore(s, cur, cur_n,
+                             rem_list, MODEST_SNAP_MAX_ITEMS, &rem_n,
+                             add_list, MODEST_SNAP_MAX_ITEMS, &add_n);
+
+    /* Already matches exact original outfit (hair, anatomy, accessories, clothes) */
+    if (rem_n == 0u && add_n == 0u) {
         nat1(NATIVE_FREE_APPEARANCE, handle);
         snap_drop(snap_idx);
         return false;
     }
 
     /*
-     * 1. Check whether every original item in rem[] is still loaded in the wardrobe
-     * registry, and whether the original outfit had real upper/lower clothing
-     * (excluding naked CAT_BASE_TOPS / CAT_BASE_BOTTOMS underlayers).
-     * If GTA VI streamed out any original item, abort cleanly rather than stripping
-     * the NPC's modest outfit into a nude state.
+     * Verify every missing original item is currently loaded in the wardrobe registry.
+     * If GTA VI temporarily streamed out an item while the ped was far away, defer
+     * cleanly instead of stripping the ped's current outfit into an incomplete state.
      */
-    uint32_t unloaded_rems = 0u;
-    bool orig_had_real_upper = false;
-    bool orig_had_real_lower = false;
-    for (uint32_t i = 0; i < s->rem_n; ++i) {
-        uint32_t ih = s->rem[i].item_hash;
-        if (!ih) continue;
-        uintptr_t def = lookup(GAME_WARDROBE_REGISTRY, ih);
-        if (!def) {
-            unloaded_rems++;
-            continue;
-        }
-        uint32_t ch = *(uint32_t *)(def + 0x18);
-        if (ch != CAT_BASE_TOPS && ch != CAT_BASE_BOTTOMS) {
-            bool u = false, l = false;
-            modest_check_category_coverage(&ch, 1u, &u, &l);
-            if (u) orig_had_real_upper = true;
-            if (l) orig_had_real_lower = true;
-        }
-    }
-    if (s->rem_n > 0u && unloaded_rems > 0u) {
-        nat1(NATIVE_FREE_APPEARANCE, handle);
-        snap_drop(snap_idx);
-        return false;
-    }
-
-    /* 2. Remove replacement items added by ModestDresser */
-    for (uint32_t i = 0; i < s->add_n; ++i) {
-        if (s->add[i].item_hash) {
-            (void)nat2(NATIVE_REM_WARDROBE_ITEM, handle, (uint64_t)s->add[i].item_hash);
+    uintptr_t (*lookup)(uintptr_t, uint32_t) = (uintptr_t (*)(uintptr_t, uint32_t))GAME_WARDROBE_ITEM_LOOKUP;
+    for (uint32_t i = 0u; i < add_n; ++i) {
+        if (add_list[i].item_hash && lookup(GAME_WARDROBE_REGISTRY, add_list[i].item_hash) == 0u) {
+            nat1(NATIVE_FREE_APPEARANCE, handle);
+            s->retry_after = now_tick + 90u;
+            return false;
         }
     }
 
-    /* 3. Batch re-add original items */
-    uint32_t added_rems = 0u;
-    for (uint32_t i = 0; i < s->rem_n; ++i) {
-        uint32_t ih = s->rem[i].item_hash;
-        uint32_t vh = s->rem[i].var_hash ? s->rem[i].var_hash : GAME_BASE_VARIANT;
+    /* 1. Remove every non-original item currently on the ped (added clothes + engine swaps) */
+    for (uint32_t i = 0u; i < rem_n; ++i) {
+        if (rem_list[i]) {
+            (void)nat2(NATIVE_REM_WARDROBE_ITEM, handle, (uint64_t)rem_list[i]);
+        }
+    }
+
+    /* 2. Re-add every missing/altered original item (genitals, nipples, hair+variant, clothes, accessories) */
+    uint32_t added_ok = 0u;
+    for (uint32_t i = 0u; i < add_n; ++i) {
+        uint32_t ih = add_list[i].item_hash;
+        uint32_t vh = add_list[i].var_hash ? add_list[i].var_hash : GAME_BASE_VARIANT;
         if (!ih) continue;
         uint64_t ok = nat2(NATIVE_ADD_WARDROBE_ITEM, handle, (uint64_t)ih | ((uint64_t)vh << 32));
         if (!(ok & 1u) && vh != GAME_BASE_VARIANT) {
             ok = nat2(NATIVE_ADD_WARDROBE_ITEM, handle, (uint64_t)ih | GAME_BASE_VARIANT_HI);
         }
-        if (ok & 1u) added_rems++;
+        if (ok & 1u) added_ok++;
     }
 
-    /* If original items failed to re-add, leave the ped's current modest outfit intact */
-    if (s->rem_n > 0u && added_rems == 0u) {
+    if (add_n > 0u && added_ok == 0u) {
         nat1(NATIVE_FREE_APPEARANCE, handle);
-        snap_note_transient_fail(snap_idx);
+        s->retry_after = now_tick + 60u;
         return false;
     }
 
-    /* 4. Per-item fallback if batch did not validate */
-    if (s->rem_n > 0u && (!slot_validate_locked(slot) || !slot_preserves_head(slot, orig_head, orig_eyes, orig_hair))) {
-        for (uint32_t i = 0; i < s->rem_n; ++i) {
-            if (s->rem[i].item_hash) (void)nat2(NATIVE_REM_WARDROBE_ITEM, handle, (uint64_t)s->rem[i].item_hash);
-        }
-        uint32_t kept_rems = 0u;
-        for (uint32_t i = 0; i < s->rem_n; ++i) {
-            uint32_t ih = s->rem[i].item_hash;
-            uint32_t vh = s->rem[i].var_hash ? s->rem[i].var_hash : GAME_BASE_VARIANT;
-            if (!ih) continue;
-            uint64_t ok = nat2(NATIVE_ADD_WARDROBE_ITEM, handle, (uint64_t)ih | ((uint64_t)vh << 32));
-            bool valid = slot_validate_locked(slot);
-            bool head_ok = slot_preserves_head(slot, orig_head, orig_eyes, orig_hair);
-            if ((ok & 1u) && valid && head_ok) { kept_rems++; continue; }
-            (void)nat2(NATIVE_REM_WARDROBE_ITEM, handle, (uint64_t)ih);
-            if (vh != GAME_BASE_VARIANT) {
-                ok = nat2(NATIVE_ADD_WARDROBE_ITEM, handle, (uint64_t)ih | GAME_BASE_VARIANT_HI);
-                valid = slot_validate_locked(slot);
-                head_ok = slot_preserves_head(slot, orig_head, orig_eyes, orig_hair);
-                if ((ok & 1u) && valid && head_ok) { kept_rems++; continue; }
+    /* 3. Per-item fallback if batch did not validate cleanly */
+    if (add_n > 0u && (!slot_validate_locked(slot) || !slot_preserves_head(slot, s->orig_head, s->orig_eyes, s->orig_hair))) {
+        for (uint32_t i = 0u; i < add_n; ++i) {
+            uint32_t ih = add_list[i].item_hash;
+            if (ih && ih != s->orig_head && ih != s->orig_eyes) {
                 (void)nat2(NATIVE_REM_WARDROBE_ITEM, handle, (uint64_t)ih);
             }
         }
-        if (kept_rems == 0u) {
+        uint32_t kept = 0u;
+        for (uint32_t i = 0u; i < add_n; ++i) {
+            uint32_t ih = add_list[i].item_hash;
+            uint32_t vh = add_list[i].var_hash ? add_list[i].var_hash : GAME_BASE_VARIANT;
+            if (!ih) continue;
+            uint64_t ok = nat2(NATIVE_ADD_WARDROBE_ITEM, handle, (uint64_t)ih | ((uint64_t)vh << 32));
+            bool valid = slot_validate_locked(slot);
+            if ((ok & 1u) && valid) { kept++; continue; }
+            if (ih != s->orig_head && ih != s->orig_eyes) {
+                (void)nat2(NATIVE_REM_WARDROBE_ITEM, handle, (uint64_t)ih);
+            }
+            if (vh != GAME_BASE_VARIANT) {
+                ok = nat2(NATIVE_ADD_WARDROBE_ITEM, handle, (uint64_t)ih | GAME_BASE_VARIANT_HI);
+                valid = slot_validate_locked(slot);
+                if ((ok & 1u) && valid) { kept++; continue; }
+                if (ih != s->orig_head && ih != s->orig_eyes) {
+                    (void)nat2(NATIVE_REM_WARDROBE_ITEM, handle, (uint64_t)ih);
+                }
+            }
+        }
+        if (kept == 0u) {
             nat1(NATIVE_FREE_APPEARANCE, handle);
-            snap_note_transient_fail(snap_idx);
+            s->retry_after = now_tick + 60u;
             return false;
         }
     }
 
-    /*
-     * 5. Anti-nude coverage guard:
-     * Never turn a clothed NPC nude if any original upper/lower garment failed to
-     * restore. (NPCs who were originally nude with !orig_had_real_upper and
-     * !orig_had_real_lower are allowed to return to their original state.)
-     */
-    bool has_upper = false, has_lower = false;
-    slot_check_coverage(slot, &has_upper, &has_lower);
-    bool coverage_ok = (!orig_had_real_upper || has_upper) &&
-                       (!orig_had_real_lower || has_lower);
-
     bool final_valid = slot_validate_locked(slot);
-    bool final_head = slot_preserves_head(slot, orig_head, orig_eyes, orig_hair);
+    bool final_head = slot_preserves_head(slot, s->orig_head, s->orig_eyes, s->orig_hair);
     uint64_t tok_lo = 0;
     uint32_t tok_hi = 0;
-    if (coverage_ok && final_valid && final_head &&
-        slot_start_stream_locked(slot, &tok_lo, &tok_hi)) {
-        g_job.active = 1u;
-        g_job.handle = handle;
-        g_job.ticks = 0u;
-        g_job.single_shot = 0u;
-        g_job.ttl_on_done = 0u;
-        g_job.pool_idx = s->pool_idx;
-        g_job.pool_sv = s->pool_sv;
-        g_job.has_pool_check = 1u;
-        g_job.slot = slot;
-        g_job.token_lo = tok_lo;
-        g_job.token_hi = tok_hi;
-        g_job.resume_mode = MODEST_MODE_OFF;
-        g_job.ent = ent;
-        g_job.cache_key = 0u;
-        g_job.is_lucia_job = s->is_lucia;
-        g_job.is_restore_job = 1u;
-        g_job.restore_snap_idx = (int32_t)snap_idx;
-        g_job.has_pending_snap = 0u;
-        g_ctrl.active_req = 1u;
+    if (final_valid && final_head && slot_start_stream_locked(slot, &tok_lo, &tok_hi)) {
+        zero_mem(job, sizeof(*job));
+        job->active = 1u;
+        job->handle = handle;
+        job->pool_idx = s->pool_idx;
+        job->pool_sv = s->pool_sv;
+        job->has_pool_check = 1u;
+        job->slot = slot;
+        job->token_lo = tok_lo;
+        job->token_hi = tok_hi;
+        job->resume_mode = MODEST_MODE_OFF;
+        job->ent = ent;
+        job->is_lucia_job = s->is_protagonist;
+        job->is_restore_job = 1u;
+        job->restore_snap_idx = (int32_t)snap_idx;
+        g_ctrl.active_req = count_active_jobs();
         g_ctrl.last_err = MODEST_ERR_NONE;
         return true;
     }
 
     nat1(NATIVE_FREE_APPEARANCE, handle);
-    snap_note_transient_fail(snap_idx);
+    s->retry_after = now_tick + 60u;
     g_ctrl.last_err = !final_head ? MODEST_ERR_HEAD_GUARD
                                   : (final_valid ? MODEST_ERR_STREAM_START : MODEST_ERR_INVALID_SLOT);
     return false;
 }
 
-/* Step active async appearance streaming request */
-static void step_job(uint32_t now_tick) {
-    DressJob *j = &g_job;
-    if (!j->active) return;
+/* Step all active async appearance streaming requests in parallel */
+static void step_all_jobs(uint32_t now_tick) {
+    for (uint32_t idx = 0u; idx < MODEST_MAX_PARALLEL_JOBS; ++idx) {
+        DressJob *j = &g_jobs[idx];
+        if (!j->active) continue;
 
-    /* Abort in-flight dress job when user switches OFF/RESTORE */
-    if (!j->is_restore_job && !j->single_shot &&
-        (g_ctrl.mode == MODEST_MODE_OFF || g_ctrl.mode == MODEST_MODE_RESTORE)) {
-        release_job_slot(j);
-        g_pending_snap.active = 0u;
-        j->active = 0u;
-        g_ctrl.active_req = 0u;
-        return;
-    }
-
-    /* Abort in-flight restore job cleanly if user toggles back ON (preserve snapshot!) */
-    if (j->is_restore_job && g_ctrl.mode == MODEST_MODE_AUTO) {
-        release_job_slot(j);
-        j->active = 0u;
-        g_ctrl.active_req = 0u;
-        return;
-    }
-
-    if (j->has_pool_check && !pool_slot_still_alive(j->pool_idx, j->pool_sv, NULL)) {
-        release_job_slot(j);
-        g_pending_snap.active = 0u;
-        if (j->is_restore_job && j->restore_snap_idx >= 0 &&
-            j->restore_snap_idx < (int32_t)MODEST_SNAP_MAX) {
-            snap_drop((uint32_t)j->restore_snap_idx);
+        /* Abort in-flight dress job when user switches OFF/RESTORE */
+        if (!j->is_restore_job && !j->single_shot &&
+            (g_ctrl.mode == MODEST_MODE_OFF || g_ctrl.mode == MODEST_MODE_RESTORE)) {
+            release_job_slot(j);
+            j->pending_snap.active = 0u;
+            j->active = 0u;
+            continue;
         }
-        j->active = 0u;
-        g_ctrl.active_req = 0u;
-        g_ctrl.last_err = MODEST_ERR_PED_DESPAWNED;
-        if (j->single_shot) g_ctrl.mode = j->resume_mode;
-        return;
-    }
 
-    uint64_t ready = nat2(NATIVE_IS_APPEARANCE_READY, j->token_lo, (uint64_t)j->token_hi);
-    if (!(ready & 1u)) {
-        if (++j->ticks < 150u) return;
-        g_ctrl.last_err = MODEST_ERR_STREAM_TIMEOUT;
-        g_ctrl.dressed_fail++;
-        g_pending_snap.active = 0u;
-        if (j->is_restore_job && j->restore_snap_idx >= 0 &&
-            j->restore_snap_idx < (int32_t)MODEST_SNAP_MAX) {
-            snap_note_transient_fail((uint32_t)j->restore_snap_idx);
+        /* Abort in-flight restore job cleanly if user toggles back ON (preserve snapshot!) */
+        if (j->is_restore_job && g_ctrl.mode == MODEST_MODE_AUTO) {
+            release_job_slot(j);
+            j->active = 0u;
+            continue;
         }
-    } else {
-        uint64_t ok = nat5(NATIVE_SET_PED_APPEARANCE, j->ent.lo, j->ent.hi,
-                           j->token_lo, (uint64_t)j->token_hi, 0u);
-        if (ok & 1u) {
-            if (j->is_restore_job) {
-                g_ctrl.restored_ok++;
-                if (j->restore_snap_idx >= 0 && j->restore_snap_idx < (int32_t)MODEST_SNAP_MAX) {
-                    snap_drop((uint32_t)j->restore_snap_idx);
-                }
-            } else {
-                g_ctrl.dressed_ok++;
-                if (j->is_lucia_job) g_ctrl.lucia_dressed++;
-                if (j->has_pending_snap) snap_commit_pending();
-            }
-            g_ctrl.last_err = MODEST_ERR_NONE;
-        } else {
-            g_ctrl.dressed_fail++;
-            g_ctrl.last_err = MODEST_ERR_SET_APP_FAILED;
-            g_pending_snap.active = 0u;
+
+        if (j->has_pool_check && !pool_slot_still_alive(j->pool_idx, j->pool_sv, NULL)) {
+            release_job_slot(j);
+            j->pending_snap.active = 0u;
             if (j->is_restore_job && j->restore_snap_idx >= 0 &&
                 j->restore_snap_idx < (int32_t)MODEST_SNAP_MAX) {
-                snap_note_transient_fail((uint32_t)j->restore_snap_idx);
+                snap_drop((uint32_t)j->restore_snap_idx);
+            }
+            j->active = 0u;
+            g_ctrl.last_err = MODEST_ERR_PED_DESPAWNED;
+            if (j->single_shot) g_ctrl.mode = j->resume_mode;
+            continue;
+        }
+
+        uint64_t ready = nat2(NATIVE_IS_APPEARANCE_READY, j->token_lo, (uint64_t)j->token_hi);
+        if (!(ready & 1u)) {
+            if (++j->ticks < 150u) continue;
+            g_ctrl.last_err = MODEST_ERR_STREAM_TIMEOUT;
+            g_ctrl.dressed_fail++;
+            j->pending_snap.active = 0u;
+            if (j->is_restore_job && j->restore_snap_idx >= 0 &&
+                j->restore_snap_idx < (int32_t)MODEST_SNAP_MAX) {
+                /* Keep snapshot alive on timeout; retry later when closer */
+                g_snaps[j->restore_snap_idx].retry_after = now_tick + 90u;
+            }
+        } else {
+            uint64_t ok = nat5(NATIVE_SET_PED_APPEARANCE, j->ent.lo, j->ent.hi,
+                               j->token_lo, (uint64_t)j->token_hi, 0u);
+            if (ok & 1u) {
+                if (j->is_restore_job) {
+                    g_ctrl.restored_ok++;
+                    if (j->restore_snap_idx >= 0 && j->restore_snap_idx < (int32_t)MODEST_SNAP_MAX) {
+                        snap_drop((uint32_t)j->restore_snap_idx);
+                    }
+                } else {
+                    g_ctrl.dressed_ok++;
+                    if (j->is_lucia_job) g_ctrl.lucia_dressed++;
+                    if (j->has_pending_snap) {
+                        modest_snap_commit_full(g_snaps, MODEST_SNAP_MAX, &g_snap_evict_rr,
+                                                &j->pending_snap, pool_slot_still_alive, NULL);
+                        g_ctrl.snap_count = modest_snap_recount(g_snaps, MODEST_SNAP_MAX);
+                    }
+                }
+                g_ctrl.last_err = MODEST_ERR_NONE;
+            } else {
+                g_ctrl.dressed_fail++;
+                g_ctrl.last_err = MODEST_ERR_SET_APP_FAILED;
+                j->pending_snap.active = 0u;
+                if (j->is_restore_job && j->restore_snap_idx >= 0 &&
+                    j->restore_snap_idx < (int32_t)MODEST_SNAP_MAX) {
+                    g_snaps[j->restore_snap_idx].retry_after = now_tick + 60u;
+                }
             }
         }
-    }
 
-    release_job_slot(j);
-    if (j->cache_key) {
-        modest_cache_set(&g_cache, j->cache_key, now_tick, j->ttl_on_done ? j->ttl_on_done : 60u);
+        release_job_slot(j);
+        if (j->cache_key) {
+            modest_cache_set(&g_cache, j->cache_key, now_tick, j->ttl_on_done ? j->ttl_on_done : 120u);
+        }
+        j->active = 0u;
+        if (j->single_shot) g_ctrl.mode = j->resume_mode;
     }
-    j->active = 0u;
-    g_ctrl.active_req = 0u;
-    if (j->single_shot) g_ctrl.mode = j->resume_mode;
+    g_ctrl.active_req = count_active_jobs();
 }
 
-/* Apply a preset item array to a ped handle with per-item validation and identity lock */
+/* Apply a preset item array to a ped handle with per-item validation and full snapshot */
 static bool apply_preset_on_handle(uint32_t handle, uint8_t *slot, EntityHandle ent,
                                    uint32_t pool_idx, uint32_t pool_sv, bool has_pool,
                                    uint32_t orig_head, uint32_t orig_eyes, uint32_t orig_hair,
                                    const CustomItem *list, uint32_t n, uint32_t cflags,
                                    uint32_t resume_mode, bool single_shot, bool is_lucia,
                                    uint64_t cache_key, uint32_t ttl_on_done) {
-    CustomItem pre[128];
-    uint32_t pre_n = has_pool ? capture_slot_items(slot, pre, 128u) : 0u;
+    DressJob *job = alloc_job_slot(single_shot);
+    if (!job) {
+        nat1(NATIVE_FREE_APPEARANCE, handle);
+        return false;
+    }
+
+    CustomItem pre[MODEST_SNAP_MAX_ITEMS];
+    uint32_t pre_n = has_pool ? capture_slot_items(slot, pre, MODEST_SNAP_MAX_ITEMS) : 0u;
 
     uint32_t count = *(uint32_t *)(slot + 0x4c);
     uint32_t *items = *(uint32_t **)(slot + 0x50);
@@ -665,11 +668,11 @@ static bool apply_preset_on_handle(uint32_t handle, uint8_t *slot, EntityHandle 
                                   ch == CAT_BRAS || ch == CAT_DRESSES || ch == CAT_VESTS ||
                                   ch == CAT_GILETS || ch == CAT_APRONS || ch == CAT_COSTUME ||
                                   ch == CAT_LINGERIE || ch == CAT_SWIMSUITS || ch == CAT_BODYSUIT ||
-                                  ch == CAT_FULL_BODY || ch == CAT_BASE_TOPS)) rm = true;
+                                  ch == CAT_FULL_BODY)) rm = true;
             if ((cflags & 2u) && (ch == CAT_HATS || ch == CAT_BANDANAS || ch == CAT_WRAPS ||
                                   ch == CAT_HAIR_ACCESSORIES || ch == CAT_MASKS)) rm = true;
             if ((cflags & 4u) && (ch == CAT_PANTS || ch == CAT_SHORTS || ch == CAT_SKIRTS ||
-                                  ch == CAT_UNDERWEAR || ch == CAT_BASE_BOTTOMS)) rm = true;
+                                  ch == CAT_UNDERWEAR)) rm = true;
             if (rm && rem_n < 32u) rem_list[rem_n++] = ih;
         }
     }
@@ -726,26 +729,27 @@ static bool apply_preset_on_handle(uint32_t handle, uint8_t *slot, EntityHandle 
     uint32_t tok_hi = 0;
     if (final_valid && final_head && (res_mask != 0u) &&
         slot_start_stream_locked(slot, &tok_lo, &tok_hi)) {
-        bool staged = has_pool && snap_stage_diff(pre, pre_n, slot, pool_idx, pool_sv, is_lucia);
-        g_job.active = 1u;
-        g_job.handle = handle;
-        g_job.ticks = 0u;
-        g_job.single_shot = single_shot ? 1u : 0u;
-        g_job.ttl_on_done = ttl_on_done;
-        g_job.pool_idx = pool_idx;
-        g_job.pool_sv = pool_sv;
-        g_job.has_pool_check = has_pool ? 1u : 0u;
-        g_job.slot = slot;
-        g_job.token_lo = tok_lo;
-        g_job.token_hi = tok_hi;
-        g_job.resume_mode = resume_mode;
-        g_job.ent = ent;
-        g_job.cache_key = cache_key;
-        g_job.is_lucia_job = is_lucia ? 1u : 0u;
-        g_job.is_restore_job = 0u;
-        g_job.restore_snap_idx = -1;
-        g_job.has_pending_snap = staged ? 1u : 0u;
-        g_ctrl.active_req = 1u;
+        zero_mem(job, sizeof(*job));
+        bool staged = has_pool && modest_snap_build_full(pre, pre_n, pool_idx, pool_sv, is_lucia,
+                                                         orig_head, orig_eyes, orig_hair,
+                                                         &job->pending_snap);
+        job->active = 1u;
+        job->handle = handle;
+        job->single_shot = single_shot ? 1u : 0u;
+        job->ttl_on_done = ttl_on_done;
+        job->pool_idx = pool_idx;
+        job->pool_sv = pool_sv;
+        job->has_pool_check = has_pool ? 1u : 0u;
+        job->slot = slot;
+        job->token_lo = tok_lo;
+        job->token_hi = tok_hi;
+        job->resume_mode = resume_mode;
+        job->ent = ent;
+        job->cache_key = cache_key;
+        job->is_lucia_job = is_lucia ? 1u : 0u;
+        job->restore_snap_idx = -1;
+        job->has_pending_snap = staged ? 1u : 0u;
+        g_ctrl.active_req = count_active_jobs();
         g_ctrl.last_err = MODEST_ERR_NONE;
         return true;
     }
@@ -760,6 +764,10 @@ static bool apply_preset_on_handle(uint32_t handle, uint8_t *slot, EntityHandle 
 /* Inspect (and optionally modestly dress) a single CPed* */
 static bool inspect_or_dress_ped(uintptr_t ped, uint32_t pool_idx, uint32_t pool_sv, bool has_pool,
                                  uint64_t cache_key, bool do_dress, bool single_shot, uint32_t now_tick) {
+    if (do_dress && !single_shot && has_pool && ped_has_active_job(pool_idx, pool_sv)) {
+        return false;
+    }
+
     uint8_t *model = *(uint8_t **)(ped + 0x20);
     if (!model) { g_ctrl.last_err = MODEST_ERR_NO_MODEL; return false; }
     uint64_t mhash = *(uint64_t *)(model + 0x60);
@@ -801,6 +809,9 @@ static bool inspect_or_dress_ped(uintptr_t ped, uint32_t pool_idx, uint32_t pool
     }
 
     uint32_t strict = g_ctrl.strict;
+    uint32_t blk_n = g_ctrl.block_count;
+    if (blk_n > MODEST_CUSTOM_BLOCK_MAX) blk_n = MODEST_CUSTOM_BLOCK_MAX;
+
     EvaluatedItem eval_items[255];
     uint32_t eval_n = (items && count <= 255u) ? count : 0u;
     for (uint32_t i = 0; i < eval_n; ++i) {
@@ -818,9 +829,17 @@ static bool inspect_or_dress_ped(uintptr_t ped, uint32_t pool_idx, uint32_t pool
             bool item_s_top = modest_is_revealing_top(ch, strict) || ((tags & 1u) != 0u);
             bool item_s_bot = modest_is_revealing_bot(ch, strict) || ((tags & 2u) != 0u);
             bool item_sw = modest_is_swimsuit(ch) || ((tags & 4u) != 0u);
+            uint32_t blk_k = 0u;
+            for (uint32_t b = 0u; b < blk_n; ++b) {
+                if (g_ctrl.custom_block[b].item_hash == ih) {
+                    blk_k = g_ctrl.custom_block[b].kind;
+                    break;
+                }
+            }
             uint32_t fl = (item_s_top ? 4u : 0u) | (item_s_bot ? 8u : 0u) | (item_sw ? 16u : 0u);
             if (!item_s_top && !item_sw && modest_is_modest_top(ch)) fl |= 1u;
             if (!item_s_bot && !item_sw && modest_is_modest_bot(ch)) fl |= 2u;
+            if (blk_k != 0u) fl |= 32u;
             g_ctrl.diag_items[i].item_hash = ih;
             g_ctrl.diag_items[i].variant_hash = vh;
             g_ctrl.diag_items[i].cat_hash = ch;
@@ -834,8 +853,11 @@ static bool inspect_or_dress_ped(uintptr_t ped, uint32_t pool_idx, uint32_t pool
         .model_m204 = m204,
         .model_m208 = m208,
         .is_lucia = is_lucia,
+        .male_modest_en = (g_ctrl.male_modest_en != 0u),
         .lucia_mode = g_ctrl.lucia_mode,
         .strict = strict,
+        .custom_block = g_ctrl.custom_block,
+        .custom_block_count = blk_n,
     };
     OutfitEvalResult er;
     modest_evaluate_outfit(&ein, &er);
@@ -860,7 +882,8 @@ static bool inspect_or_dress_ped(uintptr_t ped, uint32_t pool_idx, uint32_t pool
     if (!single_shot && !need_top && !need_bot) {
         nat1(NATIVE_FREE_APPEARANCE, handle);
         if (cache_key) {
-            uint32_t ttl = is_jason ? 20u : (er.is_male ? 150u : 75u);
+            /* Short re-check window: ~5s females, ~6s males, ~0.5s Jason; new spawns scan instantly */
+            uint32_t ttl = is_jason ? 15u : (er.is_male ? 180u : 150u);
             modest_cache_set(&g_cache, cache_key, now_tick, ttl);
         }
         return false;
@@ -877,6 +900,12 @@ static bool inspect_or_dress_ped(uintptr_t ped, uint32_t pool_idx, uint32_t pool
                                       MODEST_MODE_AUTO, false, true, cache_key, 90u);
     }
 
+    DressJob *job = alloc_job_slot(single_shot);
+    if (!job) {
+        nat1(NATIVE_FREE_APPEARANCE, handle);
+        return false;
+    }
+
     if (single_shot && !need_top && !need_bot) {
         if (er.is_male) {
             need_bot = true;
@@ -886,8 +915,9 @@ static bool inspect_or_dress_ped(uintptr_t ped, uint32_t pool_idx, uint32_t pool
         }
     }
 
-    CustomItem pre[128];
-    uint32_t pre_n = has_pool ? capture_slot_items(slot, pre, 128u) : 0u;
+    /* Capture COMPLETE pre-mod wardrobe BEFORE any modification (preserves hair, nipples, genitals, accessories) */
+    CustomItem pre[MODEST_SNAP_MAX_ITEMS];
+    uint32_t pre_n = has_pool ? capture_slot_items(slot, pre, MODEST_SNAP_MAX_ITEMS) : 0u;
 
     for (uint32_t i = 0; i < er.rem_n; ++i) {
         (void)nat2(NATIVE_REM_WARDROBE_ITEM, handle, (uint64_t)er.rem_list[i]);
@@ -899,7 +929,6 @@ static bool inspect_or_dress_ped(uintptr_t ped, uint32_t pool_idx, uint32_t pool
     bool head_ok = false;
 
     if (er.is_male) {
-        /* Male bottoms-only replacement: try verified male shorts & swim trunks across rigs */
         const uint32_t n_male = (uint32_t)(sizeof(kRepMaleBot) / sizeof(kRepMaleBot[0]));
         uint32_t start = is_jason ? 0u : (pick % n_male);
         for (uint32_t step = 0u; step < n_male; ++step) {
@@ -941,26 +970,27 @@ static bool inspect_or_dress_ped(uintptr_t ped, uint32_t pool_idx, uint32_t pool
     uint64_t tok_lo = 0;
     uint32_t tok_hi = 0;
     if ((ok & 1u) && valid && head_ok && slot_start_stream_locked(slot, &tok_lo, &tok_hi)) {
-        bool staged = has_pool && snap_stage_diff(pre, pre_n, slot, pool_idx, pool_sv, is_lucia || is_jason);
-        g_job.active = 1u;
-        g_job.handle = handle;
-        g_job.ticks = 0u;
-        g_job.single_shot = single_shot ? 1u : 0u;
-        g_job.ttl_on_done = is_jason ? 20u : 60u;
-        g_job.pool_idx = pool_idx;
-        g_job.pool_sv = pool_sv;
-        g_job.has_pool_check = has_pool ? 1u : 0u;
-        g_job.slot = slot;
-        g_job.token_lo = tok_lo;
-        g_job.token_hi = tok_hi;
-        g_job.resume_mode = MODEST_MODE_OFF;
-        g_job.ent = ent;
-        g_job.cache_key = cache_key;
-        g_job.is_lucia_job = 0u;
-        g_job.is_restore_job = 0u;
-        g_job.restore_snap_idx = -1;
-        g_job.has_pending_snap = staged ? 1u : 0u;
-        g_ctrl.active_req = 1u;
+        zero_mem(job, sizeof(*job));
+        bool staged = has_pool && modest_snap_build_full(pre, pre_n, pool_idx, pool_sv,
+                                                         is_lucia || is_jason,
+                                                         er.orig_head, er.orig_eyes, er.orig_hair,
+                                                         &job->pending_snap);
+        job->active = 1u;
+        job->handle = handle;
+        job->single_shot = single_shot ? 1u : 0u;
+        job->ttl_on_done = is_jason ? 15u : 120u;
+        job->pool_idx = pool_idx;
+        job->pool_sv = pool_sv;
+        job->has_pool_check = has_pool ? 1u : 0u;
+        job->slot = slot;
+        job->token_lo = tok_lo;
+        job->token_hi = tok_hi;
+        job->resume_mode = MODEST_MODE_OFF;
+        job->ent = ent;
+        job->cache_key = cache_key;
+        job->restore_snap_idx = -1;
+        job->has_pending_snap = staged ? 1u : 0u;
+        g_ctrl.active_req = count_active_jobs();
         g_ctrl.last_err = MODEST_ERR_NONE;
         return true;
     }
@@ -969,7 +999,7 @@ static bool inspect_or_dress_ped(uintptr_t ped, uint32_t pool_idx, uint32_t pool
     g_ctrl.dressed_fail++;
     g_ctrl.last_err = !head_ok ? MODEST_ERR_HEAD_GUARD
                                : (valid ? MODEST_ERR_ADD_ITEM_FAILED : MODEST_ERR_INVALID_SLOT);
-    if (cache_key) modest_cache_set(&g_cache, cache_key, now_tick, is_jason ? 30u : 300u);
+    if (cache_key) modest_cache_set(&g_cache, cache_key, now_tick, is_jason ? 30u : 240u);
     return false;
 }
 
@@ -1075,7 +1105,7 @@ static uintptr_t find_closest_npc(const uint8_t *local, uint8_t *pool, uint32_t 
     return best;
 }
 
-/* ---- On-Demand Mature Content & Romance Monitor ---- */
+/* ---- On-Demand Mature Content, Explicit Anim Auto-Clear & Romance Monitor ---- */
 static uint32_t g_blackout_fade_handle = 0;
 static uint32_t g_blackout_active = 0;
 static uint32_t g_blackout_scene_handle = 0;
@@ -1095,6 +1125,7 @@ static uint32_t g_action_cooldown = 0;
 static uint32_t g_anim_alert_cooldown = 0;
 static uint32_t g_anim_suppress_until = 0;
 static uint32_t g_anim_was_nearby = 0;
+static uint32_t g_anim_auto_hud_cd = 0;
 static uint32_t g_rom_clip_alert_cd = 0;
 static uint32_t g_rom_clip_was_active = 0;
 static uint32_t g_rom_clip_suppress_until = 0;
@@ -1394,7 +1425,7 @@ static void scan_active_content(bool *out_blackout_scene_alive) {
     uintptr_t pbase_u = (uintptr_t)pbase;
     uintptr_t pend_u = pbase ? (pbase_u + (uintptr_t)pstride * (uintptr_t)pcap) : 0u;
 
-    /* 1. Thread-safe CAnimSceneManager scan matching engine lock hierarchy */
+    /* 1. Thread-safe CAnimSceneManager scan */
     uint32_t handles[512];
     uint32_t handle_n = 0u;
     void (*rw_lock)(uintptr_t) = (void (*)(uintptr_t))GAME_RWLOCK_READ_LOCK;
@@ -1418,6 +1449,8 @@ static void scan_active_content(bool *out_blackout_scene_alive) {
         }
     }
     rw_unlock(GAME_ANIMSCENE_MGR_LOCK);
+
+    uint32_t anim_mode = g_ctrl.anim_mode;
 
     for (uint32_t i = 0; i < handle_n; ++i) {
         uint32_t shandle = handles[i];
@@ -1471,7 +1504,7 @@ static void scan_active_content(bool *out_blackout_scene_alive) {
             g_scan_rom_handle = shandle;
             g_scan_rom_hash = shash;
             g_scan_rom_skippable = skippable ? 1u : 0u;
-        } else if (has_local && pbase &&
+        } else if (anim_mode != ANIM_MODE_OFF && has_local && pbase &&
                    modest_hash_in_sorted(kMatureScenarioHashes, (uint32_t)MATURE_SCENARIO_HASH_COUNT, shash)) {
             if (sped >= pbase_u && sped < pend_u && ((sped - pbase_u) % pstride) == 0u &&
                 sped != (uintptr_t)local) {
@@ -1508,38 +1541,40 @@ static void scan_active_content(bool *out_blackout_scene_alive) {
             }
         }
 
-        uint32_t checked = 0u;
-        uint32_t steps = 0u;
-        while (steps < pcap && checked < 12u) {
-            uint32_t i = g_anim_ped_cursor % pcap;
-            g_anim_ped_cursor = (i + 1u) % pcap;
-            steps++;
+        if (anim_mode != ANIM_MODE_OFF) {
+            uint32_t checked = 0u;
+            uint32_t steps = 0u;
+            while (steps < pcap && checked < 16u) {
+                uint32_t i = g_anim_ped_cursor % pcap;
+                g_anim_ped_cursor = (i + 1u) % pcap;
+                steps++;
 
-            uint32_t sv = pslots[i];
-            if ((~sv & 0x1ffffu) != 0u) continue;
-            uint8_t *ped = pbase + (uintptr_t)pstride * i;
-            if (ped == local) continue;
-            uint8_t *model = *(uint8_t **)(ped + 0x20);
-            if (!is_valid_heap_ptr((uintptr_t)model) ||
-                *(const uint32_t *)(model + 0x264) != GAME_HUMAN_MODEL_TYPE) continue;
-            uint64_t mh = *(const uint64_t *)(model + 0x60);
-            if (mh == HASH_JASON || mh == HASH_LUCIA) continue;
-            uint32_t m204 = *(const uint32_t *)(model + 0x204);
-            uint32_t m208 = *(const uint32_t *)(model + 0x208);
-            if (m204 == MODEL_MALE_204 || m208 == MODEL_MALE_208) continue;
-            if (states) {
-                uint8_t st = states[*(const uint32_t *)(ped + 0x9c) & 0x1ffffu];
-                if ((uint8_t)(st - 5u) < 2u) continue;
-            }
+                uint32_t sv = pslots[i];
+                if ((~sv & 0x1ffffu) != 0u) continue;
+                uint8_t *ped = pbase + (uintptr_t)pstride * i;
+                if (ped == local) continue;
+                uint8_t *model = *(uint8_t **)(ped + 0x20);
+                if (!is_valid_heap_ptr((uintptr_t)model) ||
+                    *(const uint32_t *)(model + 0x264) != GAME_HUMAN_MODEL_TYPE) continue;
+                uint64_t mh = *(const uint64_t *)(model + 0x60);
+                if (mh == HASH_JASON || mh == HASH_LUCIA) continue;
+                uint32_t m204 = *(const uint32_t *)(model + 0x204);
+                uint32_t m208 = *(const uint32_t *)(model + 0x208);
+                if (m204 == MODEL_MALE_204 || m208 == MODEL_MALE_208) continue;
+                if (states) {
+                    uint8_t st = states[*(const uint32_t *)(ped + 0x9c) & 0x1ffffu];
+                    if ((uint8_t)(st - 5u) < 2u) continue;
+                }
 
-            float pp[3];
-            ped_world_pos(ped, pp);
-            float dx = pp[0] - lp[0], dy = pp[1] - lp[1], dz = pp[2] - lp[2];
-            if (dx * dx + dy * dy + dz * dz > 625.0f) continue;
+                float pp[3];
+                ped_world_pos(ped, pp);
+                float dx = pp[0] - lp[0], dy = pp[1] - lp[1], dz = pp[2] - lp[2];
+                if (dx * dx + dy * dy + dz * dz > 900.0f) continue;
 
-            checked++;
-            if (ped_playing_dict_in((uintptr_t)ped, kMatureClipDictHashes, (uint32_t)MATURE_CLIP_DICT_COUNT)) {
-                add_flagged_anim_ped((uintptr_t)ped);
+                checked++;
+                if (ped_playing_dict_in((uintptr_t)ped, kMatureClipDictHashes, (uint32_t)MATURE_CLIP_DICT_COUNT)) {
+                    add_flagged_anim_ped((uintptr_t)ped);
+                }
             }
         }
     }
@@ -1675,15 +1710,28 @@ static void step_content_monitor(uint32_t now_tick, bool action_up_edge, bool is
                 }
             }
 
-            if (g_scan_anim_ped_n > 0u) {
-                if ((int32_t)(now_tick - g_anim_suppress_until) < 0) {
-                    g_ctrl.anims_cleared += clear_flagged_ambient_anims();
-                } else if (g_scan_flagged_handle == 0u && g_scan_rom_handle == 0u && !g_scan_rom_clip &&
-                           (!g_anim_was_nearby || (int32_t)(now_tick - g_anim_alert_cooldown) >= 0)) {
-                    g_anim_was_nearby = 1u;
-                    g_anim_alert_cooldown = now_tick + 600u;
-                    hud_feed("Mature animation nearby: Press R3 + Left to clear", TOAST_ANIM_NEARBY_PROMPT);
-                    g_ctrl.toggle_seq++;
+            /* C. Explicit nearby NPC animations: Auto-Clear / Prompt / OFF */
+            uint32_t amode = g_ctrl.anim_mode;
+            if (g_scan_anim_ped_n > 0u && amode != ANIM_MODE_OFF) {
+                if (amode == ANIM_MODE_AUTO) {
+                    uint32_t cleared = clear_flagged_ambient_anims();
+                    if (cleared > 0u) {
+                        g_ctrl.anims_cleared += cleared;
+                        if ((int32_t)(now_tick - g_anim_auto_hud_cd) >= 0) {
+                            g_anim_auto_hud_cd = now_tick + 180u;
+                            hud_feed("Modest Mode: Auto-cleared explicit animation", TOAST_ANIMS_CLEARED);
+                        }
+                    }
+                } else {
+                    if ((int32_t)(now_tick - g_anim_suppress_until) < 0) {
+                        g_ctrl.anims_cleared += clear_flagged_ambient_anims();
+                    } else if (g_scan_flagged_handle == 0u && g_scan_rom_handle == 0u && !g_scan_rom_clip &&
+                               (!g_anim_was_nearby || (int32_t)(now_tick - g_anim_alert_cooldown) >= 0)) {
+                        g_anim_was_nearby = 1u;
+                        g_anim_alert_cooldown = now_tick + 600u;
+                        hud_feed("Mature animation nearby: Press R3 + Left to clear", TOAST_ANIM_NEARBY_PROMPT);
+                        g_ctrl.toggle_seq++;
+                    }
                 }
             } else {
                 g_anim_was_nearby = 0u;
@@ -1691,7 +1739,7 @@ static void step_content_monitor(uint32_t now_tick, bool action_up_edge, bool is
         }
     }
 
-    /* On-demand R3 + D-Pad Left action */
+    /* On-demand R3 + D-Pad Left emergency action */
     if (action_up_edge && !is_loading && (int32_t)(now_tick - g_action_cooldown) >= 0) {
         g_action_cooldown = now_tick + 16u;
         if (g_blackout_active) {
@@ -1744,6 +1792,59 @@ static void step_content_monitor(uint32_t now_tick, bool action_up_edge, bool is
     }
 }
 
+/* Launch up to max_jobs parallel restores (protagonists first, then nearest live peds) */
+static uint32_t launch_parallel_restores(uint8_t *local, uint8_t *pool, uint32_t now_tick) {
+    uint32_t max_jobs = get_max_jobs();
+    uint32_t launched = 0u;
+
+    /* 1. Protagonists first */
+    for (uint32_t i = 0u; i < MODEST_SNAP_MAX && count_active_jobs() < max_jobs; ++i) {
+        if (g_snaps[i].active && g_snaps[i].is_protagonist) {
+            if (start_restore_snap(i, now_tick)) launched++;
+        }
+    }
+
+    uint8_t *pbase = *(uint8_t **)pool;
+    uint32_t pstride = *(uint32_t *)(pool + 0x08);
+    uint32_t pcap = *(uint32_t *)(pool + 0x0c);
+    float lp[3];
+    ped_world_pos(local, lp);
+
+    /* 2. Fill remaining parallel slots with nearest ready snapshots */
+    while (count_active_jobs() < max_jobs) {
+        int32_t best_snap = -1;
+        float best_d2 = 1e30f;
+        for (uint32_t i = 0u; i < MODEST_SNAP_MAX; ++i) {
+            if (!g_snaps[i].active) continue;
+            if (snap_has_active_job((int32_t)i)) continue;
+            if ((int32_t)(now_tick - g_snaps[i].retry_after) < 0) continue;
+            if (!pool_slot_still_alive(g_snaps[i].pool_idx, g_snaps[i].pool_sv, NULL)) {
+                snap_drop(i);
+                continue;
+            }
+            float d2 = 1e29f;
+            if (pbase && pstride && g_snaps[i].pool_idx < pcap) {
+                uint8_t *ped = pbase + (uintptr_t)pstride * g_snaps[i].pool_idx;
+                float pp[3];
+                ped_world_pos(ped, pp);
+                float dx = pp[0] - lp[0], dy = pp[1] - lp[1], dz = pp[2] - lp[2];
+                d2 = dx * dx + dy * dy + dz * dz;
+            }
+            if (best_snap < 0 || d2 < best_d2) {
+                best_d2 = d2;
+                best_snap = (int32_t)i;
+            }
+        }
+        if (best_snap < 0) break;
+        if (!start_restore_snap((uint32_t)best_snap, now_tick)) {
+            /* If this candidate deferred or resolved without streaming, keep looping */
+            continue;
+        }
+        launched++;
+    }
+    return launched;
+}
+
 __attribute__((used))
 void modest_tick(void) {
     if (__atomic_exchange_n(&g_in_hook, 1, __ATOMIC_ACQ_REL)) return;
@@ -1757,20 +1858,19 @@ void modest_tick(void) {
     g_last_tsc = now;
     uint32_t now_tick = ++g_ctrl.ticks;
 
-    if (g_ctrl.clear_cache) {
+    if (g_ctrl.clear_cache || g_ctrl.block_seq != g_last_block_seq) {
+        g_last_block_seq = g_ctrl.block_seq;
         modest_cache_reset(&g_cache);
         g_lucia_next_tick = 0u;
         g_jason_next_tick = 0u;
         g_ctrl.clear_cache = 0u;
     }
 
-    /* ---- DualSense Hotkeys ----
-       1. L3 + D-pad Down  -> Toggle Modest Mode ON / OFF (restoring original outfits on OFF)
-       2. R3 + D-pad Left  -> On-demand Skip / Hide+Mute / Clear Mature or Romance Animation
-       3. R3 + D-pad Down  -> Cycle Romance Skip mode: Prompt -> Auto-Skip -> OFF
-       4. R3 + D-pad Right -> Toggle Female Strictness: Default (1) <-> High / All Shorts & Skirts (3)
+    /* ---- Streamlined DualSense Hotkeys (all configuration lives in Web Mod Menu :7450) ----
+       1. L3 + D-pad Down -> Toggle Modest Mode ON / OFF (cleanly restores original outfits on OFF)
+       2. R3 + D-pad Left -> Emergency Hide / Blackout Screen (or Skip Scene / Clear / Reveal)
     */
-    PadEdges edges = { false, false, false, false };
+    PadEdges edges = { false, false };
     if (g_ctrl.pad_toggle_en) {
         uint32_t cur_pad[GAME_PAD_COUNT];
         for (uint32_t p = 0; p < GAME_PAD_COUNT; ++p) {
@@ -1778,43 +1878,14 @@ void modest_tick(void) {
         }
         modest_pad_poll_edges(cur_pad, g_prev_pad, &edges);
 
-        if (edges.strict_toggle && (int32_t)(now_tick - g_toggle_cooldown) >= 0) {
-            g_toggle_cooldown = now_tick + 16u;
-            bool is_high = (g_ctrl.strict & MODEST_STRICT_SHORTS_SKIRT) != 0u;
-            if (is_high) {
-                g_ctrl.strict = MODEST_STRICT_CROPS_TANKS;
-                hud_feed("Strictness: Default (keeps shorts/skirts)", TOAST_STRICT_DEFAULT);
-            } else {
-                g_ctrl.strict = MODEST_STRICT_CROPS_TANKS | MODEST_STRICT_SHORTS_SKIRT;
-                hud_feed("Strictness: High (covers all shorts/skirts)", TOAST_STRICT_HIGH);
-            }
-            modest_cache_reset(&g_cache);
-            g_lucia_next_tick = 0u;
-            g_ctrl.toggle_seq++;
-        } else if (edges.romance_cycle && (int32_t)(now_tick - g_toggle_cooldown) >= 0) {
-            g_toggle_cooldown = now_tick + 16u;
-            uint32_t cur_rm = g_ctrl.romance_mode;
-            uint32_t next_rm = (cur_rm == ROMANCE_MODE_PROMPT)
-                                   ? ROMANCE_MODE_AUTO
-                                   : ((cur_rm == ROMANCE_MODE_AUTO) ? ROMANCE_MODE_OFF : ROMANCE_MODE_PROMPT);
-            g_ctrl.romance_mode = next_rm;
-            g_alerted_rom_handle = 0u;
-            g_rom_auto_skip_handle = 0u;
-            g_rom_clip_was_active = 0u;
-            if (next_rm == ROMANCE_MODE_PROMPT) {
-                hud_feed("Romance Skip: Prompt (R3 + Left)", TOAST_ROMANCE_MODE_PROMPT);
-            } else if (next_rm == ROMANCE_MODE_AUTO) {
-                hud_feed("Romance Skip: Auto-Skip", TOAST_ROMANCE_MODE_AUTO);
-            } else {
-                hud_feed("Romance Skip: OFF", TOAST_ROMANCE_MODE_OFF);
-            }
-            g_ctrl.toggle_seq++;
-        } else if (edges.modest_toggle && (int32_t)(now_tick - g_toggle_cooldown) >= 0) {
+        if (edges.modest_toggle && (int32_t)(now_tick - g_toggle_cooldown) >= 0) {
             if (g_blackout_active) blackout_stop();
             g_toggle_cooldown = now_tick + 22u;
             if (g_ctrl.mode == MODEST_MODE_AUTO) {
-                g_restore_retries = 0u;
-                zero_mem(g_snap_fail_cnt, sizeof(g_snap_fail_cnt));
+                g_restore_idle_ticks = 0u;
+                for (uint32_t i = 0u; i < MODEST_SNAP_MAX; ++i) {
+                    g_snaps[i].retry_after = 0u;
+                }
                 g_ctrl.snap_count = modest_snap_recount(g_snaps, MODEST_SNAP_MAX);
                 g_ctrl.mode = (g_ctrl.snap_count > 0u) ? MODEST_MODE_RESTORE : MODEST_MODE_OFF;
                 hud_feed("Modest Mode: OFF", TOAST_MODEST_OFF);
@@ -1842,12 +1913,14 @@ void modest_tick(void) {
     bool is_faded = ((nat0(NATIVE_IS_SCREEN_FADED) & 1u) != 0u);
     bool hard_transition = is_loading || is_switching || (g_scan_skipping_cutscene != 0u);
     if (hard_transition || is_faded) {
-        if (g_job.active) {
-            release_job_slot(&g_job);
-            g_pending_snap.active = 0u;
-            g_job.active = 0u;
-            g_ctrl.active_req = 0u;
+        for (uint32_t i = 0u; i < MODEST_MAX_PARALLEL_JOBS; ++i) {
+            if (g_jobs[i].active) {
+                release_job_slot(&g_jobs[i]);
+                g_jobs[i].pending_snap.active = 0u;
+                g_jobs[i].active = 0u;
+            }
         }
+        g_ctrl.active_req = 0u;
         uint32_t settle = hard_transition ? 45u : 15u;
         if ((int32_t)(now_tick + settle - g_transition_cooldown) > 0) {
             g_transition_cooldown = now_tick + settle;
@@ -1856,76 +1929,37 @@ void modest_tick(void) {
     }
     if ((int32_t)(now_tick - g_transition_cooldown) < 0) goto out;
 
-    if (g_job.active) {
-        step_job(now_tick);
-        goto out;
-    }
+    /* Always step all active parallel jobs first so freed slots refill on the same tick */
+    step_all_jobs(now_tick);
 
     uint8_t *local = *(uint8_t **)(uintptr_t)GAME_LOCAL_PED_POINTER;
     uint8_t *pool = *(uint8_t **)(uintptr_t)GAME_PED_POOL;
     if (!local || !pool) goto out;
 
     uint32_t mode = g_ctrl.mode;
-    if (mode == MODEST_MODE_OFF) goto out;
 
-    /* Mode 6: Restore snapshotted outfits (protagonists first, then nearest live NPCs), then OFF */
-    if (mode == MODEST_MODE_RESTORE) {
-        for (uint32_t i = 0; i < MODEST_SNAP_MAX; ++i) {
-            if (g_snaps[i].active && g_snaps[i].is_lucia) {
-                if (start_restore_snap(i)) { g_restore_retries = 0u; goto out; }
-            }
-        }
-
-        uint8_t *pbase = *(uint8_t **)pool;
-        uint32_t pstride = *(uint32_t *)(pool + 0x08);
-        uint32_t pcap = *(uint32_t *)(pool + 0x0c);
-        float lp[3];
-        ped_world_pos(local, lp);
-
-        int32_t best_snap = -1;
-        float best_d2 = 1e30f;
-        for (uint32_t i = 0; i < MODEST_SNAP_MAX; ++i) {
-            if (!g_snaps[i].active) continue;
-            if (!pool_slot_still_alive(g_snaps[i].pool_idx, g_snaps[i].pool_sv, NULL)) {
-                snap_drop(i);
-                continue;
-            }
-            float d2 = 1e29f;
-            if (pbase && pstride && g_snaps[i].pool_idx < pcap) {
-                uint8_t *ped = pbase + (uintptr_t)pstride * g_snaps[i].pool_idx;
-                float pp[3];
-                ped_world_pos(ped, pp);
-                float dx = pp[0] - lp[0], dy = pp[1] - lp[1], dz = pp[2] - lp[2];
-                d2 = dx * dx + dy * dy + dz * dz;
-            }
-            if (best_snap < 0 || d2 < best_d2) {
-                best_d2 = d2;
-                best_snap = (int32_t)i;
-            }
-        }
-
-        if (best_snap >= 0) {
-            if (start_restore_snap((uint32_t)best_snap)) {
-                g_restore_retries = 0u;
-                goto out;
-            }
-        }
-
-        g_ctrl.snap_count = modest_snap_recount(g_snaps, MODEST_SNAP_MAX);
-        if (g_ctrl.snap_count == 0u || ++g_restore_retries >= 120u) {
-            g_restore_retries = 0u;
-            g_ctrl.mode = MODEST_MODE_OFF;
-        }
-        goto out;
-    }
-
-    if (mode == MODEST_MODE_SCAN || mode == MODEST_MODE_DRESS_ONE) {
+    /* Mode 1: Synchronous non-disruptive Inspect Nearest NPC (for Web Mod Menu) */
+    if (mode == MODEST_MODE_SCAN) {
         uint32_t idx = 0u, sv = 0u;
         uintptr_t want = (uintptr_t)g_ctrl.target_ped;
         uintptr_t ped = want ? find_valid_pool_ped(pool, want, &idx, &sv)
                              : find_closest_npc(local, pool, &idx, &sv);
         if (ped) {
-            bool started = inspect_or_dress_ped(ped, idx, sv, true, 0u, mode == MODEST_MODE_DRESS_ONE, true, now_tick);
+            (void)inspect_or_dress_ped(ped, idx, sv, true, 0u, false, true, now_tick);
+        } else {
+            g_ctrl.last_err = MODEST_ERR_NO_TARGET_PED;
+        }
+        g_ctrl.mode = (g_ctrl.custom_flags & 8u) ? MODEST_MODE_AUTO : MODEST_MODE_OFF;
+        goto out;
+    }
+
+    if (mode == MODEST_MODE_DRESS_ONE) {
+        uint32_t idx = 0u, sv = 0u;
+        uintptr_t want = (uintptr_t)g_ctrl.target_ped;
+        uintptr_t ped = want ? find_valid_pool_ped(pool, want, &idx, &sv)
+                             : find_closest_npc(local, pool, &idx, &sv);
+        if (ped) {
+            bool started = inspect_or_dress_ped(ped, idx, sv, true, 0u, true, true, now_tick);
             if (!started) g_ctrl.mode = MODEST_MODE_OFF;
         } else {
             g_ctrl.last_err = MODEST_ERR_NO_TARGET_PED;
@@ -1949,8 +1983,29 @@ void modest_tick(void) {
         goto out;
     }
 
-    /* Mode 3: Automatic Modest Dresser (ambient female + male NPCs, Lucia, and Jason) */
+    /* Mode 6 (RESTORE) and Mode 0 (OFF) background out-of-range restore watcher */
+    if (mode == MODEST_MODE_RESTORE || (mode == MODEST_MODE_OFF && g_ctrl.snap_count > 0u)) {
+        uint32_t launched = launch_parallel_restores(local, pool, now_tick);
+        g_ctrl.snap_count = modest_snap_recount(g_snaps, MODEST_SNAP_MAX);
+        if (mode == MODEST_MODE_RESTORE) {
+            if (launched > 0u || count_active_jobs() > 0u) {
+                g_restore_idle_ticks = 0u;
+            } else if (g_ctrl.snap_count == 0u || ++g_restore_idle_ticks >= 30u) {
+                /* All reachable NPCs restored; enter OFF while keeping any far-away snaps for auto-restore */
+                g_restore_idle_ticks = 0u;
+                g_ctrl.mode = MODEST_MODE_OFF;
+            }
+        }
+        goto out;
+    }
+
+    if (mode == MODEST_MODE_OFF) goto out;
+
+    /* Mode 3: Automatic Parallel Modest Dresser (ambient female + male NPCs, Lucia, and Jason) */
     if (mode == MODEST_MODE_AUTO) {
+        uint32_t max_jobs = get_max_jobs();
+        if (count_active_jobs() >= max_jobs) goto out;
+
         uint32_t cap = *(uint32_t *)(pool + 0x0c);
         if (cap == 0u || cap > 4096u) goto out;
         uint8_t *base = *(uint8_t **)pool;
@@ -1969,9 +2024,7 @@ void modest_tick(void) {
                 if (find_valid_pool_ped(pool, (uintptr_t)local, &lidx, &lsv)) {
                     g_lucia_next_tick = now_tick + 45u;
                     uint64_t lkey = ((uint64_t)lsv << 16) | (uint64_t)lidx;
-                    if (inspect_or_dress_ped((uintptr_t)local, lidx, lsv, true, lkey, true, false, now_tick)) {
-                        goto out;
-                    }
+                    (void)inspect_or_dress_ped((uintptr_t)local, lidx, lsv, true, lkey, true, false, now_tick);
                 }
             } else {
                 g_lucia_next_tick = now_tick + 60u;
@@ -1979,31 +2032,38 @@ void modest_tick(void) {
         }
 
         /* Fast local protagonist guard: Jason (catches shower undress / thong immediately) */
-        if ((int32_t)(now_tick - g_jason_next_tick) >= 0) {
+        if (g_ctrl.male_modest_en && count_active_jobs() < max_jobs &&
+            (int32_t)(now_tick - g_jason_next_tick) >= 0) {
             if (lhash == HASH_JASON) {
                 uint32_t jidx = 0u, jsv = 0u;
                 if (find_valid_pool_ped(pool, (uintptr_t)local, &jidx, &jsv)) {
                     g_jason_next_tick = now_tick + 15u;
                     uint64_t jkey = ((uint64_t)jsv << 16) | (uint64_t)jidx;
-                    if (inspect_or_dress_ped((uintptr_t)local, jidx, jsv, true, jkey, true, false, now_tick)) {
-                        goto out;
-                    }
+                    (void)inspect_or_dress_ped((uintptr_t)local, jidx, jsv, true, jkey, true, false, now_tick);
                 }
             } else {
                 g_jason_next_tick = now_tick + 45u;
             }
         }
 
+        uint32_t free_slots = (count_active_jobs() < max_jobs) ? (max_jobs - count_active_jobs()) : 0u;
+        if (free_slots == 0u) goto out;
+
         float lp[3];
         ped_world_pos(local, lp);
         float max_d2 = (float)g_ctrl.radius_sq;
+        bool male_en = (g_ctrl.male_modest_en != 0u);
 
-        /* Nearest-first sweep: dress closest visible female & male NPCs before distant crowd */
-        ModestScanCand best[3];
+        /* Nearest-first parallel sweep: inspect up to (free_slots + 4) closest uncached NPCs */
+        uint32_t want_n = free_slots + 4u;
+        if (want_n > MODEST_MAX_PARALLEL_JOBS) want_n = MODEST_MAX_PARALLEL_JOBS;
+
+        ModestScanCand best[MODEST_MAX_PARALLEL_JOBS];
         uint32_t best_n = 0u;
         for (uint32_t i = 0u; i < cap; ++i) {
             uint32_t sv = slots[i];
             if ((~sv & 0x1ffffu) != 0u) continue;
+            if (ped_has_active_job(i, sv)) continue;
 
             uint8_t *ped = base + (uintptr_t)stride * i;
             if (ped == local) continue;
@@ -2011,7 +2071,14 @@ void modest_tick(void) {
             if (!model || *(uint32_t *)(model + 0x264) != GAME_HUMAN_MODEL_TYPE) continue;
             uint64_t mh = *(uint64_t *)(model + 0x60);
             if (mh == HASH_LUCIA && g_ctrl.lucia_mode == LUCIA_MODE_OFF) continue;
+            if (mh == HASH_JASON && !male_en) continue;
             if (mh != HASH_LUCIA && mh != HASH_JASON && is_mission_or_script_ped(ped)) continue;
+
+            if (!male_en) {
+                uint32_t m204 = *(uint32_t *)(model + 0x204);
+                uint32_t m208 = *(uint32_t *)(model + 0x208);
+                if (m204 == MODEL_MALE_204 || m208 == MODEL_MALE_208) continue;
+            }
 
             if (states) {
                 uint8_t st = states[*(uint32_t *)(ped + 0x9c) & 0x1ffffu];
@@ -2023,7 +2090,7 @@ void modest_tick(void) {
             float dx = pp[0] - lp[0], dy = pp[1] - lp[1], dz = pp[2] - lp[2];
             float d2 = dx * dx + dy * dy + dz * dz;
             if (d2 > max_d2) continue;
-            if (best_n >= 3u && d2 >= best[2].dist_sq) continue;
+            if (best_n >= want_n && d2 >= best[want_n - 1u].dist_sq) continue;
 
             uint64_t key = ((uint64_t)sv << 16) | (uint64_t)i;
             if (modest_cache_is_fresh(&g_cache, key, now_tick)) continue;
@@ -2035,14 +2102,12 @@ void modest_tick(void) {
                 .ped = (uintptr_t)ped,
                 .dist_sq = d2,
             };
-            modest_nearest_insert(best, &best_n, 3u, &cand);
+            modest_nearest_insert(best, &best_n, want_n, &cand);
         }
 
-        for (uint32_t k = 0u; k < best_n; ++k) {
-            if (inspect_or_dress_ped(best[k].ped, best[k].pool_idx, best[k].pool_sv,
-                                     true, best[k].cache_key, true, false, now_tick)) {
-                break;
-            }
+        for (uint32_t k = 0u; k < best_n && count_active_jobs() < max_jobs; ++k) {
+            (void)inspect_or_dress_ped(best[k].ped, best[k].pool_idx, best[k].pool_sv,
+                                       true, best[k].cache_key, true, false, now_tick);
         }
     }
 
