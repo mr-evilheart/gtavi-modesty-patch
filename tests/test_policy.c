@@ -106,6 +106,11 @@ static void test_tag_group_classification(void) {
     WdTagGroup g_bikini = { 0, 0, 1u, 1u, v_bikini };
     assert(modest_classify_tag_groups(&g_bikini, 1u, CAT_TSHIRTS, 0u) == 4u);
 
+    uint32_t v_swim[1] = { TAG_SWIM };
+    WdTagGroup g_swim = { 0, 0, 1u, 1u, v_swim };
+    assert(modest_classify_tag_groups(&g_swim, 1u, CAT_SHORTS, 0u) == 12u);
+    assert(modest_classify_tag_groups(&g_swim, 1u, CAT_TSHIRTS, 0u) == 4u);
+
     uint32_t v_tube[1] = { TAG_TUBE };
     WdTagGroup g_tube = { 0, 0, 1u, 1u, v_tube };
     assert(modest_classify_tag_groups(&g_tube, 1u, CAT_SKIRTS, 0u) == 2u);
@@ -115,7 +120,6 @@ static void test_tag_group_classification(void) {
     WdTagGroup g_crop = { 0, 0, 1u, 1u, v_crop };
     assert(modest_classify_tag_groups(&g_crop, 1u, CAT_TSHIRTS, 0u) == 0u);
     assert(modest_classify_tag_groups(&g_crop, 1u, CAT_TSHIRTS, MODEST_STRICT_CROPS_TANKS) == 1u);
-    /* Cropped pants are NOT revealing tops */
     assert(modest_classify_tag_groups(&g_crop, 1u, CAT_PANTS, MODEST_STRICT_CROPS_TANKS) == 0u);
 
     uint32_t v_mini[1] = { TAG_MINI };
@@ -124,7 +128,6 @@ static void test_tag_group_classification(void) {
     assert(modest_classify_tag_groups(&g_mini, 1u, CAT_SKIRTS, MODEST_STRICT_CROPS_TANKS) == 2u);
     assert(modest_classify_tag_groups(&g_mini, 1u, CAT_DRESSES, 0u) == 0u);
 
-    /* Guard against absurd counts */
     WdTagGroup g_bad = { 0, 0, 99u, 99u, v_bikini };
     assert(modest_classify_tag_groups(&g_bad, 1u, CAT_TSHIRTS, 3u) == 0u);
     assert(modest_classify_tag_groups(&g_bikini, 64u, CAT_TSHIRTS, 3u) == 0u);
@@ -166,14 +169,15 @@ static void test_outfit_evaluation_rules(void) {
     assert(out2.need_top && !out2.need_bot);
     assert(out2.rem_n == 1u && out2.rem_list[0] == 0x3002u);
 
-    /* 3. Male ped detected via model hash or base gender item */
+    /* 3. Male ped detected via model hash: pants already cover him */
     OutfitEvalInput in_male = in2;
     in_male.model_m204 = MODEL_MALE_204;
     OutfitEvalResult out_male;
     modest_evaluate_outfit(&in_male, &out_male);
     assert(out_male.is_male && !out_male.is_female);
+    assert(!out_male.need_top && !out_male.need_bot);
 
-    /* 4. Shorts allowed under strict=1, replaced under strict=3 */
+    /* 4. Shorts allowed under strict=1, replaced under strict=3 for females */
     EvaluatedItem shorts_npc[] = {
         { 0x1001u, 0, CAT_HEADS, 0 },
         { 0x1002u, 0, CAT_EYES, 0 },
@@ -220,17 +224,91 @@ static void test_outfit_evaluation_rules(void) {
     in_lucia.lucia_mode = LUCIA_MODE_OFF;
     modest_evaluate_outfit(&in_lucia, &out_l);
     assert(!out_l.need_top && !out_l.need_bot);
+
+    /* 6. Fully nude and partially nude female NPCs MUST be dressed */
+    EvaluatedItem nude_female[] = {
+        { 0x1001u, 0, CAT_HEADS, 0 },
+        { 0x1002u, 0, CAT_EYES, 0 },
+        { 0x1003u, 0, CAT_HAIR_STYLES, 0 },
+    };
+    OutfitEvalInput in_nf = in1;
+    in_nf.items = nude_female;
+    in_nf.item_count = 3u;
+    OutfitEvalResult out_nf;
+    modest_evaluate_outfit(&in_nf, &out_nf);
+    assert(out_nf.need_top && out_nf.need_bot);
+
+    EvaluatedItem bra_only_female[] = {
+        { 0x1001u, 0, CAT_HEADS, 0 },
+        { 0x1002u, 0, CAT_EYES, 0 },
+        { 0x3002u, 0, CAT_BRAS, 0 },
+    };
+    in_nf.items = bra_only_female;
+    in_nf.item_count = 3u;
+    modest_evaluate_outfit(&in_nf, &out_nf);
+    assert(out_nf.need_top && out_nf.need_bot);
+    assert(out_nf.rem_n == 1u && out_nf.rem_list[0] == 0x3002u);
+
+    EvaluatedItem shorts_only_female[] = {
+        { 0x1001u, 0, CAT_HEADS, 0 },
+        { 0x1002u, 0, CAT_EYES, 0 },
+        { 0x4001u, 0, CAT_SHORTS, 0 },
+    };
+    in_nf.items = shorts_only_female;
+    in_nf.item_count = 3u;
+    modest_evaluate_outfit(&in_nf, &out_nf);
+    assert(out_nf.need_top && !out_nf.need_bot);
+
+    EvaluatedItem shirt_only_female[] = {
+        { 0x1001u, 0, CAT_HEADS, 0 },
+        { 0x1002u, 0, CAT_EYES, 0 },
+        { 0x2001u, 0, CAT_TSHIRTS, 0 },
+    };
+    in_nf.items = shirt_only_female;
+    in_nf.item_count = 3u;
+    modest_evaluate_outfit(&in_nf, &out_nf);
+    assert(!out_nf.need_top && out_nf.need_bot);
+
+    /* 7. Male NPC & Jason bottoms-only rules */
+    OutfitEvalInput in_m = {
+        .items = nude_female, .item_count = 3u,
+        .model_m204 = MODEL_MALE_204, .model_m208 = MODEL_MALE_208,
+        .is_lucia = false, .lucia_mode = LUCIA_MODE_MODEST_GUARD,
+        .strict = MODEST_STRICT_CROPS_TANKS | MODEST_STRICT_SHORTS_SKIRT,
+    };
+    OutfitEvalResult out_m;
+    modest_evaluate_outfit(&in_m, &out_m);
+    assert(out_m.is_male && !out_m.need_top && out_m.need_bot);
+
+    /* Male in thong / underwear only -> remove thong, add shorts, never top */
+    EvaluatedItem male_thong[] = {
+        { 0x1001u, 0, CAT_HEADS, 0 },
+        { 0x1002u, 0, CAT_EYES, 0 },
+        { 0x5555u, 0, CAT_UNDERWEAR, 2u },
+    };
+    in_m.items = male_thong;
+    in_m.item_count = 3u;
+    modest_evaluate_outfit(&in_m, &out_m);
+    assert(!out_m.need_top && out_m.need_bot);
+    assert(out_m.rem_n == 1u && out_m.rem_list[0] == 0x5555u);
+
+    /* Shirtless male in swim trunks (tag_bits=12) MUST stay untouched even under strict=3 */
+    EvaluatedItem male_trunks[] = {
+        { 0x1001u, 0, CAT_HEADS, 0 },
+        { 0x1002u, 0, CAT_EYES, 0 },
+        { 0xad0890f0u, 0, CAT_SHORTS, 12u },
+    };
+    in_m.items = male_trunks;
+    in_m.item_count = 3u;
+    modest_evaluate_outfit(&in_m, &out_m);
+    assert(!out_m.need_top && !out_m.need_bot && out_m.rem_n == 0u);
 }
 
 static void test_mission_ped_and_identity_guards(void) {
-    /* Ambient ped: ped+0x38 == 0, (ped+0xb4 & 0x3e) == 0x14, (ped+0xb0 & 1) == 0 */
     assert(!modest_is_mission_or_script_ped_fields(0u, 0x14u, 0x10u));
-    /* Ambient venue/pool/scenario ped: ped+0x38 != 0 with POPTYPE_RANDOM_AMBIENT (0x14) must NOT be skipped */
     assert(!modest_is_mission_or_script_ped_fields(0x114f4c1290ULL, 0x14u, 0x10u));
-    /* POPTYPE_MISSION via (ped+0xb4 & 0x3e) == 0x0a */
     assert(modest_is_mission_or_script_ped_fields(0u, 0x0au, 0x10u));
     assert(modest_is_mission_or_script_ped_fields(0x114f4c1290ULL, 0x0au, 0x10u));
-    /* Pending delete via ped+0xb0 & 1 */
     assert(modest_is_mission_or_script_ped_fields(0u, 0x14u, 0x11u));
 
     uint32_t pairs[] = { 0xAAAAu, 1u, 0xBBBBu, 1u, 0xCCCCu, 1u };
@@ -251,6 +329,11 @@ static void test_mission_ped_and_identity_guards(void) {
     uint32_t cats_bot[] = { CAT_PANTS };
     modest_check_category_coverage(cats_bot, 1u, &up, &lo);
     assert(!up && lo);
+
+    /* Naked base underlayers MUST NOT count as upper or lower clothing */
+    uint32_t cats_base[] = { CAT_BASE_TOPS, CAT_BASE_BOTTOMS };
+    modest_check_category_coverage(cats_base, 2u, &up, &lo);
+    assert(!up && !lo);
 }
 
 static void test_cache_ttl_and_wraparound(void) {
@@ -265,12 +348,10 @@ static void test_cache_ttl_and_wraparound(void) {
     assert(modest_cache_is_fresh(&cache, 0xCAFEu, 149u));
     assert(!modest_cache_is_fresh(&cache, 0xCAFEu, 150u));
 
-    /* Refresh existing entry in-place */
     modest_cache_set(&cache, 0xCAFEu, 200u, 10u);
     assert(modest_cache_is_fresh(&cache, 0xCAFEu, 209u));
     assert(!modest_cache_is_fresh(&cache, 0xCAFEu, 210u));
 
-    /* Unsigned 32-bit wrap-around */
     modest_cache_set(&cache, 0xBEEFu, 0xFFFFFFF0u, 0x40u);
     assert(modest_cache_is_fresh(&cache, 0xBEEFu, 0xFFFFFFFFu));
     assert(modest_cache_is_fresh(&cache, 0xBEEFu, 0x00000010u));
@@ -298,11 +379,9 @@ static void test_snapshot_diff_merge_and_eviction(void) {
     assert(s1.rem_n == 1u && s1.rem[0].item_hash == 0x20u);
     assert(s1.add_n == 1u && s1.add[0].item_hash == 0x40u);
 
-    /* No-op diff returns false */
     OutfitSnap noop;
     assert(!modest_snap_build_diff(pre, 3u, pre, 3u, 5u, 0xABCDu, false, &noop));
 
-    /* Compositional merge: second edit on same ped (0x40 -> 0x50) keeps original 0x20 in rem and 0x50 in add */
     OutfitSnap table[4];
     memset(table, 0, sizeof(table));
     uint32_t rr = 0u;
@@ -317,7 +396,6 @@ static void test_snapshot_diff_merge_and_eviction(void) {
     assert(table[0].rem_n == 1u && table[0].rem[0].item_hash == 0x20u);
     assert(table[0].add_n == 1u && table[0].add[0].item_hash == 0x50u);
 
-    /* Fill table with Lucia at slot 0, reclaim dead slot 2 first, then never evict Lucia */
     memset(table, 0, sizeof(table));
     rr = 0u;
     for (uint32_t i = 0; i < 4u; ++i) {
@@ -344,97 +422,83 @@ static void test_dualsense_edge_detection(void) {
     uint32_t cur[GAME_PAD_COUNT] = { 0, 0, 0, 0 };
     PadEdges e;
 
-    /* Rising edge on L3 + Down */
     cur[0] = PAD_L3 | PAD_DPAD_DOWN;
     modest_pad_poll_edges(cur, prev, &e);
-    assert(e.modest_toggle && !e.content_action && !e.romance_cycle);
+    assert(e.modest_toggle && !e.content_action && !e.romance_cycle && !e.strict_toggle);
 
-    /* Held on next tick -> no repeat edge */
     modest_pad_poll_edges(cur, prev, &e);
-    assert(!e.modest_toggle && !e.content_action && !e.romance_cycle);
+    assert(!e.modest_toggle && !e.content_action && !e.romance_cycle && !e.strict_toggle);
 
-    /* R3 + Left fires content_action only (does not touch D-pad Up / phone) */
     cur[0] = PAD_R3 | PAD_DPAD_LEFT;
     modest_pad_poll_edges(cur, prev, &e);
-    assert(!e.modest_toggle && e.content_action && !e.romance_cycle);
+    assert(!e.modest_toggle && e.content_action && !e.romance_cycle && !e.strict_toggle);
 
-    /* L3 + Up, L3 + Left, and L3 + Right must produce ZERO events */
+    cur[0] = PAD_R3 | PAD_DPAD_RIGHT;
+    modest_pad_poll_edges(cur, prev, &e);
+    assert(!e.modest_toggle && !e.content_action && !e.romance_cycle && e.strict_toggle);
+
     cur[0] = PAD_L3 | PAD_DPAD_UP | PAD_DPAD_LEFT | PAD_DPAD_RIGHT;
     modest_pad_poll_edges(cur, prev, &e);
-    assert(!e.modest_toggle && !e.content_action && !e.romance_cycle);
+    assert(!e.modest_toggle && !e.content_action && !e.romance_cycle && !e.strict_toggle);
 
-    /* R3 + Down on controller slot 2 */
     cur[0] = 0u;
     cur[2] = PAD_R3 | PAD_DPAD_DOWN;
     modest_pad_poll_edges(cur, prev, &e);
-    assert(!e.modest_toggle && !e.content_action && e.romance_cycle);
+    assert(!e.modest_toggle && !e.content_action && e.romance_cycle && !e.strict_toggle);
 }
 
 static void test_audio_dialogue_mute_filter(void) {
-    /* Mirrors GTA VI's real audCategory tree structure */
     const AudioCatNode tree[] = {
-        { AUDCAT_BASE,             0,  -1 }, /* 0 */
-        { AUDCAT_SFX_SLIDER,       1,   0 }, /* 1 */
-        { AUDCAT_GAME_WORLD,       2,   1 }, /* 2 */
-        { 0x8e7dd3e0u,             3,   2 }, /* 3: AMBIENCE */
-        { 0x8da12117u,            44,   2 }, /* 4: PEDS */
-        { AUDCAT_SPEECH,          62,   2 }, /* 5: SPEECH */
-        { AUDCAT_SPEECH_AMBIENT,  63,  62 }, /* 6: SPEECH_AMBIENT */
-        { AUDCAT_SPEECH_SCRIPTED, 64,  62 }, /* 7: SPEECH_SCRIPTED */
-        { AUDCAT_SPEECH_PAIN,     65,  62 }, /* 8: SPEECH_PAIN */
-        { AUDCAT_SPEECH_BREATHING,67,  62 }, /* 9: SPEECH_BREATHING */
-        { AUDCAT_SPEECH_VOCAL,    68,  62 }, /* 10: SPEECH_VOCALIZATIONS */
-        { 0xcadd9676u,           108,   2 }, /* 11: WATER */
-        { AUDCAT_CUTSCENES,      130,   1 }, /* 12: CUTSCENES */
-        { AUDCAT_FRONTEND_MENU,  133,   1 }, /* 13: FRONTEND_MENU */
-        { AUDCAT_MUSIC_SLIDER,   135,   0 }, /* 14: MUSIC_SLIDER */
-        { 0xc6a400e9u,           167,   0 }, /* 15: system / narration */
+        { AUDCAT_BASE,             0,  -1 },
+        { AUDCAT_SFX_SLIDER,       1,   0 },
+        { AUDCAT_GAME_WORLD,       2,   1 },
+        { 0x8e7dd3e0u,             3,   2 },
+        { 0x8da12117u,            44,   2 },
+        { AUDCAT_SPEECH,          62,   2 },
+        { AUDCAT_SPEECH_AMBIENT,  63,  62 },
+        { AUDCAT_SPEECH_SCRIPTED, 64,  62 },
+        { AUDCAT_SPEECH_PAIN,     65,  62 },
+        { AUDCAT_SPEECH_BREATHING,67,  62 },
+        { AUDCAT_SPEECH_VOCAL,    68,  62 },
+        { 0xcadd9676u,           108,   2 },
+        { AUDCAT_CUTSCENES,      130,   1 },
+        { AUDCAT_FRONTEND_MENU,  133,   1 },
+        { AUDCAT_MUSIC_SLIDER,   135,   0 },
+        { 0xc6a400e9u,           167,   0 },
     };
     const uint32_t n = (uint32_t)(sizeof(tree) / sizeof(tree[0]));
 
-    /* Default mode: AUDIO_MUTE_DIALOGUE keeps SPEECH_SCRIPTED + SPEECH_AMBIENT + UI/system */
-    assert(!modest_audio_cat_should_mute(tree, n, 0u,  AUDIO_MUTE_DIALOGUE)); /* BASE */
-    assert(!modest_audio_cat_should_mute(tree, n, 1u,  AUDIO_MUTE_DIALOGUE)); /* SFX_SLIDER */
-    assert(!modest_audio_cat_should_mute(tree, n, 2u,  AUDIO_MUTE_DIALOGUE)); /* GAME_WORLD */
-    assert( modest_audio_cat_should_mute(tree, n, 3u,  AUDIO_MUTE_DIALOGUE)); /* AMBIENCE */
-    assert( modest_audio_cat_should_mute(tree, n, 4u,  AUDIO_MUTE_DIALOGUE)); /* PEDS */
-    assert(!modest_audio_cat_should_mute(tree, n, 5u,  AUDIO_MUTE_DIALOGUE)); /* SPEECH parent */
-    assert(!modest_audio_cat_should_mute(tree, n, 6u,  AUDIO_MUTE_DIALOGUE)); /* SPEECH_AMBIENT */
-    assert(!modest_audio_cat_should_mute(tree, n, 7u,  AUDIO_MUTE_DIALOGUE)); /* SPEECH_SCRIPTED */
-    assert( modest_audio_cat_should_mute(tree, n, 8u,  AUDIO_MUTE_DIALOGUE)); /* SPEECH_PAIN */
-    assert( modest_audio_cat_should_mute(tree, n, 9u,  AUDIO_MUTE_DIALOGUE)); /* SPEECH_BREATHING */
-    assert( modest_audio_cat_should_mute(tree, n, 10u, AUDIO_MUTE_DIALOGUE)); /* SPEECH_VOCAL */
-    assert( modest_audio_cat_should_mute(tree, n, 11u, AUDIO_MUTE_DIALOGUE)); /* WATER */
-    assert( modest_audio_cat_should_mute(tree, n, 12u, AUDIO_MUTE_DIALOGUE)); /* CUTSCENES */
-    assert(!modest_audio_cat_should_mute(tree, n, 13u, AUDIO_MUTE_DIALOGUE)); /* FRONTEND_MENU */
-    assert( modest_audio_cat_should_mute(tree, n, 14u, AUDIO_MUTE_DIALOGUE)); /* MUSIC_SLIDER */
-    assert(!modest_audio_cat_should_mute(tree, n, 15u, AUDIO_MUTE_DIALOGUE)); /* system */
+    assert(!modest_audio_cat_should_mute(tree, n, 0u,  AUDIO_MUTE_DIALOGUE));
+    assert(!modest_audio_cat_should_mute(tree, n, 1u,  AUDIO_MUTE_DIALOGUE));
+    assert(!modest_audio_cat_should_mute(tree, n, 2u,  AUDIO_MUTE_DIALOGUE));
+    assert( modest_audio_cat_should_mute(tree, n, 3u,  AUDIO_MUTE_DIALOGUE));
+    assert( modest_audio_cat_should_mute(tree, n, 4u,  AUDIO_MUTE_DIALOGUE));
+    assert(!modest_audio_cat_should_mute(tree, n, 5u,  AUDIO_MUTE_DIALOGUE));
+    assert(!modest_audio_cat_should_mute(tree, n, 6u,  AUDIO_MUTE_DIALOGUE));
+    assert(!modest_audio_cat_should_mute(tree, n, 7u,  AUDIO_MUTE_DIALOGUE));
+    assert( modest_audio_cat_should_mute(tree, n, 8u,  AUDIO_MUTE_DIALOGUE));
+    assert( modest_audio_cat_should_mute(tree, n, 9u,  AUDIO_MUTE_DIALOGUE));
+    assert( modest_audio_cat_should_mute(tree, n, 10u, AUDIO_MUTE_DIALOGUE));
+    assert( modest_audio_cat_should_mute(tree, n, 11u, AUDIO_MUTE_DIALOGUE));
+    assert( modest_audio_cat_should_mute(tree, n, 12u, AUDIO_MUTE_DIALOGUE));
+    assert(!modest_audio_cat_should_mute(tree, n, 13u, AUDIO_MUTE_DIALOGUE));
+    assert( modest_audio_cat_should_mute(tree, n, 14u, AUDIO_MUTE_DIALOGUE));
+    assert(!modest_audio_cat_should_mute(tree, n, 15u, AUDIO_MUTE_DIALOGUE));
 
-    /* Scripted-only mode also mutes SPEECH_AMBIENT while keeping SPEECH_SCRIPTED */
     assert( modest_audio_cat_should_mute(tree, n, 6u,  AUDIO_MUTE_SCRIPTED_ONLY));
     assert(!modest_audio_cat_should_mute(tree, n, 7u,  AUDIO_MUTE_SCRIPTED_ONLY));
 
-    /* Full mute delegates to AUDIO_MIXER_MUTE_FRAMES so per-category returns false */
     assert(!modest_audio_cat_should_mute(tree, n, 3u,  AUDIO_MUTE_FULL));
     assert(!modest_audio_cat_should_mute(tree, n, 14u, AUDIO_MUTE_FULL));
 }
 
 static void test_fastfwd_loop_and_timeout_guard(void) {
-    /* Normal forward progression stays in fast-forward */
     assert(modest_fastfwd_evaluate(0u, 0.0f, -1.0f, false, 0u) == FASTFWD_CONTINUE);
     assert(modest_fastfwd_evaluate(30u, 4.5f, 4.0f, false, 0u) == FASTFWD_CONTINUE);
-
-    /* Looping timeline wrap (e.g. 8.6s -> 1.2s) immediately drops rate back to 1.0x */
     assert(modest_fastfwd_evaluate(40u, 1.2f, 8.6f, false, 0u) == FASTFWD_RESTORE_RATE_1X);
-
-    /* Soft cap at 90 ticks (~3s) drops rate back to 1.0x even without a wrap */
     assert(modest_fastfwd_evaluate(90u, 15.0f, 15.0f, false, 0u) == FASTFWD_RESTORE_RATE_1X);
-
-    /* Grace period after restoring 1.0x lets exit triggers fire before aborting blackout */
     assert(modest_fastfwd_evaluate(120u, 2.0f, 8.6f, true, 90u) == FASTFWD_CONTINUE);
     assert(modest_fastfwd_evaluate(150u, 3.0f, 8.6f, true, 90u) == FASTFWD_ABORT_BLACKOUT);
-
-    /* Hard ceiling at 180 ticks (~6s) unconditionally aborts blackout */
     assert(modest_fastfwd_evaluate(180u, 1.0f, 1.0f, false, 0u) == FASTFWD_ABORT_BLACKOUT);
 }
 
