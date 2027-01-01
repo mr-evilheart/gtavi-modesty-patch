@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MODEST_VERSION_STR         "1.0.2"
+#define MODEST_VERSION_STR         "1.0.3"
 #define MODEST_MAGIC               UINT32_C(0x4D4F4456) /* "MODV" */
 #define MODEST_ABI_VERSION         UINT32_C(1)
 
@@ -37,7 +37,7 @@ typedef enum {
 
 /* Strictness bitmask for ModestCtrl.strict */
 #define MODEST_STRICT_CROPS_TANKS  UINT32_C(1u << 0) /* Tank tops, cropped tops, mini dresses/skirts */
-#define MODEST_STRICT_SHORTS_SKIRT UINT32_C(1u << 1) /* All shorts and skirts */
+#define MODEST_STRICT_SHORTS_SKIRT UINT32_C(1u << 1) /* All female shorts and skirts */
 
 /* Lucia modest dressing modes for ModestCtrl.lucia_mode */
 #define LUCIA_MODE_OFF             0u /* Do not alter Lucia's outfit */
@@ -63,6 +63,8 @@ typedef enum {
     TOAST_ROMANCE_MODE_PROMPT   = 32u,
     TOAST_ROMANCE_MODE_AUTO     = 33u,
     TOAST_ROMANCE_MODE_OFF      = 34u,
+    TOAST_STRICT_DEFAULT        = 35u,
+    TOAST_STRICT_HIGH           = 36u,
 } ModestToastId;
 
 /* Diagnostic error codes reported via ModestCtrl.last_err */

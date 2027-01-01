@@ -45,7 +45,7 @@ typedef struct {
     uint32_t pool_sv;
     uint32_t rem_n; /* original items removed/evicted (re-add on restore) */
     uint32_t add_n; /* replacement items we added (remove on restore) */
-    uint32_t is_lucia;
+    uint32_t is_lucia; /* non-zero for protagonist (Lucia or Jason): never evicted, restored first */
     CustomItem rem[MODEST_SNAP_MAX_REM];
     CustomItem add[MODEST_SNAP_MAX_ADD];
 } OutfitSnap;
@@ -54,7 +54,7 @@ typedef struct {
     uint32_t item_hash;
     uint32_t var_hash;
     uint32_t cat_hash;
-    uint32_t tag_bits; /* bit0=revealing_top, bit1=revealing_bot, bit2=full_revealing */
+    uint32_t tag_bits; /* bit0=revealing_top, bit1=revealing_bot, bit2=full_revealing, bit3=swim_trunks */
 } EvaluatedItem;
 
 typedef struct {
@@ -84,6 +84,7 @@ typedef struct {
     bool modest_toggle;
     bool content_action;
     bool romance_cycle;
+    bool strict_toggle;
 } PadEdges;
 
 typedef struct {
@@ -105,7 +106,7 @@ bool modest_is_revealing_top(uint32_t cat, uint32_t strict);
 bool modest_is_revealing_bot(uint32_t cat, uint32_t strict);
 bool modest_is_swimsuit(uint32_t cat);
 
-/* Tag metadata classifier (returns bit0=top, bit1=bot, bit2=full-body) */
+/* Tag metadata classifier (returns bit0=top, bit1=bot, bit2=full-body, bit3=swim_trunks) */
 uint32_t modest_classify_tag_groups(const WdTagGroup *groups, uint16_t group_count,
                                     uint32_t cat, uint32_t strict);
 
