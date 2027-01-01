@@ -84,10 +84,14 @@ uint32_t modest_classify_tag_groups(const WdTagGroup *groups, uint16_t group_cou
         if (!vals || vc == 0 || vc > 16u) continue;
         for (uint32_t j = 0; j < vc; ++j) {
             uint32_t v = vals[j];
-            if (v == TAG_BIKINI || v == TAG_SWIM || v == TAG_SWIMMING ||
-                v == TAG_ROMPER || v == TAG_PLAY_SUIT || v == TAG_BODYSUIT ||
-                v == TAG_BONDAGE || v == TAG_TEDDY || v == TAG_STRIP ||
-                v == TAG_PAJAMA || v == TAG_ROBE || v == TAG_SHOWER) {
+            if (v == TAG_SWIM || v == TAG_SWIMMING) {
+                bits |= 4u;
+                /* Mark swim shorts/trunks so males can wear swim trunks while females still flag swimwear */
+                if (cat == CAT_SHORTS) bits |= 8u;
+            } else if (v == TAG_BIKINI ||
+                       v == TAG_ROMPER || v == TAG_PLAY_SUIT || v == TAG_BODYSUIT ||
+                       v == TAG_BONDAGE || v == TAG_TEDDY || v == TAG_STRIP ||
+                       v == TAG_PAJAMA || v == TAG_ROBE || v == TAG_SHOWER) {
                 bits |= 4u;
             } else if (v == TAG_LINGERIE || v == TAG_CORSET || v == TAG_HALTER ||
                        v == TAG_PLUNGE || v == TAG_STRAPLESS || v == TAG_OFF_SHOULDER) {
@@ -124,12 +128,12 @@ void modest_evaluate_outfit(const OutfitEvalInput *in, OutfitEvalResult *out) {
     bool has_lucia_headwrap = false;
 
     uint32_t n = in->item_count;
+
+    /* Pass 1: resolve ped gender first so male-vs-female bottom rules are exact */
     if (in->items && n >= 1u && n <= 255u) {
         for (uint32_t i = 0; i < n; ++i) {
             uint32_t ih = in->items[i].item_hash;
             uint32_t ch = in->items[i].cat_hash;
-            uint32_t tags = in->items[i].tag_bits;
-
             if (ch == CAT_GENDER_BASE) {
                 if (ih == ITEM_GENDER_MALE) is_male_item = true;
                 else if (ih == ITEM_GENDER_FEMALE) is_female_item = true;
@@ -139,6 +143,51 @@ void modest_evaluate_outfit(const OutfitEvalInput *in, OutfitEvalResult *out) {
             if ((ch == CAT_HAIR_STYLES || ch == CAT_WIGS) && !out->orig_hair) out->orig_hair = ih;
             if (ih == ITEM_LUCIA_HEADWRAP_1 || ih == ITEM_LUCIA_HEADWRAP_2) {
                 has_lucia_headwrap = true;
+            }
+        }
+    }
+
+    bool is_male = is_male_item ||
+                   (in->model_m204 == MODEL_MALE_204) ||
+                   (in->model_m208 == MODEL_MALE_208);
+    bool is_female = !is_male &&
+                     (is_female_item ||
+                      (in->model_m204 == MODEL_FEMALE_204) ||
+                      (in->model_m208 == MODEL_FEMALE_208));
+
+    /* Pass 2: evaluate worn items */
+    if (in->items && n >= 1u && n <= 255u) {
+        for (uint32_t i = 0; i < n; ++i) {
+            uint32_t ih = in->items[i].item_hash;
+            uint32_t ch = in->items[i].cat_hash;
+            uint32_t tags = in->items[i].tag_bits;
+
+            if (is_male) {
+                /*
+                 * Male bottoms-only rule:
+                 *   - Pants, full-body outfits, regular shorts, and swim trunks are allowed
+                 *     (even under strict == 3, which applies to female shorts/skirts only).
+                 *   - Underwear, base bottom layer, speedos/swimsuits, thongs, briefs,
+                 *     g-strings, bikini/shower bottoms are flagged & removed when exposed.
+                 */
+                bool is_swim_trunks = (ch == CAT_SHORTS) && ((tags & 8u) != 0u) && ((tags & 2u) == 0u);
+                bool male_bad_bot = (ch == CAT_UNDERWEAR || ch == CAT_BASE_BOTTOMS ||
+                                     ch == CAT_SWIMSUITS || ch == CAT_BODYSUIT ||
+                                     ch == CAT_LINGERIE ||
+                                     ((tags & 2u) != 0u) ||
+                                     (((tags & 4u) != 0u) && !is_swim_trunks));
+
+                if (male_bad_bot) {
+                    has_s_bot = true;
+                    if (out->rem_n < MODEST_MAX_REM_LIST) {
+                        out->rem_list[out->rem_n++] = ih;
+                    }
+                } else if (modest_is_modest_bot(ch)) {
+                    has_m_bot = true;
+                } else if (ch == CAT_SHORTS || ch == CAT_SKIRTS) {
+                    has_shorts_or_skirt = true;
+                }
+                continue;
             }
 
             bool item_s_top = modest_is_revealing_top(ch, in->strict) || ((tags & 1u) != 0u);
@@ -163,32 +212,42 @@ void modest_evaluate_outfit(const OutfitEvalInput *in, OutfitEvalResult *out) {
         }
     }
 
-    bool is_male = is_male_item ||
-                   (in->model_m204 == MODEL_MALE_204) ||
-                   (in->model_m208 == MODEL_MALE_208);
-    bool is_female = !is_male &&
-                     (is_female_item ||
-                      (in->model_m204 == MODEL_FEMALE_204) ||
-                      (in->model_m208 == MODEL_FEMALE_208));
+    bool need_top = false;
+    bool need_bot = false;
 
-    bool exposed_underwear = has_s_bot && !has_m_bot && !has_shorts_or_skirt;
-    bool strict_shorts = ((in->strict & MODEST_STRICT_SHORTS_SKIRT) != 0u) &&
-                         has_shorts_or_skirt && !has_m_bot;
+    if (is_male) {
+        /* Males: bottoms only. Dress when nude or wearing exposed underwear/thong/briefs/speedo. */
+        bool has_male_coverage = has_m_bot || has_shorts_or_skirt;
+        need_top = false;
+        need_bot = !has_male_coverage;
+        if (has_male_coverage) {
+            /* Already covered by shorts/pants: do not strip any underlayer items */
+            out->rem_n = 0u;
+        }
+    } else {
+        bool exposed_underwear = has_s_bot && !has_m_bot && !has_shorts_or_skirt;
+        bool strict_shorts = ((in->strict & MODEST_STRICT_SHORTS_SKIRT) != 0u) &&
+                             has_shorts_or_skirt && !has_m_bot;
 
-    /* Open jackets/cardigans/vests over a revealing underlayer without a closed base top still need a top. */
-    bool need_top = has_sw || (has_s_top && !has_m_base_top) || (exposed_underwear && !has_m_top);
-    bool need_bot = has_sw || exposed_underwear || strict_shorts;
+        /* Catch fully nude and partially nude females (missing top and/or missing bottoms) */
+        bool bare_top = is_female && !has_m_top;
+        bool bare_bot = is_female && !has_m_bot && !has_shorts_or_skirt;
 
-    if (in->is_lucia && out->orig_head && out->orig_eyes) {
-        if (in->lucia_mode == LUCIA_MODE_OFF) {
-            need_top = false;
-            need_bot = false;
-        } else {
-            if (!has_m_base_top) need_top = true;
-            if (!has_m_bot && !has_shorts_or_skirt) need_bot = true;
-            if (in->lucia_mode == LUCIA_MODE_ALWAYS_PRESET && !has_lucia_headwrap) {
-                need_top = true;
-                need_bot = true;
+        /* Open jackets/cardigans/vests over a revealing underlayer without a closed base top still need a top. */
+        need_top = has_sw || bare_top || (has_s_top && !has_m_base_top) || (exposed_underwear && !has_m_top);
+        need_bot = has_sw || bare_bot || exposed_underwear || strict_shorts;
+
+        if (in->is_lucia && out->orig_head && out->orig_eyes) {
+            if (in->lucia_mode == LUCIA_MODE_OFF) {
+                need_top = false;
+                need_bot = false;
+            } else {
+                if (!has_m_base_top) need_top = true;
+                if (!has_m_bot && !has_shorts_or_skirt) need_bot = true;
+                if (in->lucia_mode == LUCIA_MODE_ALWAYS_PRESET && !has_lucia_headwrap) {
+                    need_top = true;
+                    need_bot = true;
+                }
             }
         }
     }
@@ -212,12 +271,6 @@ void modest_evaluate_outfit(const OutfitEvalInput *in, OutfitEvalResult *out) {
 bool modest_is_mission_or_script_ped_fields(uintptr_t script_ext_ptr,
                                             uint32_t pop_word,
                                             uint8_t delete_flags) {
-    /*
-     * Note: ambient venue/pool/club/scenario NPCs also receive a non-null ped+0x38
-     * extension while keeping POPTYPE_RANDOM_AMBIENT (pop=10, pop_word&0x3e == 0x14).
-     * Gate on POPTYPE_MISSION (pop=5, 0x0a) and pending-delete (ped+0xb0 & 1) so
-     * story/mission actors stay protected without skipping ambient venues.
-     */
     (void)script_ext_ptr;
     if ((pop_word & 0x3eu) == 0x0au) return true;
     if ((delete_flags & 1u) != 0u) return true;
@@ -246,6 +299,7 @@ void modest_check_category_coverage(const uint32_t *cats, uint32_t count,
     *has_lower = false;
     if (!cats || count == 0 || count > 255u) return;
 
+    /* Note: CAT_BASE_TOPS and CAT_BASE_BOTTOMS are naked body underlayers, NOT clothing. */
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t c = cats[i];
         if (c == CAT_DRESSES || c == CAT_FULL_BODY || c == CAT_COSTUME ||
@@ -258,11 +312,11 @@ void modest_check_category_coverage(const uint32_t *cats, uint32_t count,
             c == CAT_TANK_TOPS || c == CAT_HOODIES || c == CAT_SWEATSHIRTS ||
             c == CAT_JACKETS || c == CAT_COATS || c == CAT_VESTS ||
             c == CAT_GILETS || c == CAT_APRONS || c == CAT_BODICES ||
-            c == CAT_BRAS || c == CAT_BASE_TOPS) {
+            c == CAT_BRAS) {
             *has_upper = true;
         }
         if (c == CAT_PANTS || c == CAT_SHORTS || c == CAT_SKIRTS ||
-            c == CAT_UNDERWEAR || c == CAT_BASE_BOTTOMS) {
+            c == CAT_UNDERWEAR) {
             *has_lower = true;
         }
     }
@@ -437,10 +491,12 @@ void modest_pad_poll_edges(const uint32_t cur_buttons[GAME_PAD_COUNT],
     out_edges->modest_toggle = false;
     out_edges->content_action = false;
     out_edges->romance_cycle = false;
+    out_edges->strict_toggle = false;
 
     const uint32_t m_act = PAD_R3 | PAD_DPAD_LEFT;
     const uint32_t m_mod = PAD_L3 | PAD_DPAD_DOWN;
     const uint32_t m_rom = PAD_R3 | PAD_DPAD_DOWN;
+    const uint32_t m_str = PAD_R3 | PAD_DPAD_RIGHT;
 
     for (uint32_t p = 0; p < GAME_PAD_COUNT; ++p) {
         uint32_t cur = cur_buttons[p];
@@ -452,6 +508,9 @@ void modest_pad_poll_edges(const uint32_t cur_buttons[GAME_PAD_COUNT],
         }
         if ((cur & m_rom) == m_rom && (prev & m_rom) != m_rom) {
             out_edges->romance_cycle = true;
+        }
+        if ((cur & m_str) == m_str && (prev & m_str) != m_str) {
+            out_edges->strict_toggle = true;
         }
         if ((cur & m_mod) == m_mod && (prev & m_mod) != m_mod) {
             out_edges->modest_toggle = true;
@@ -472,17 +531,13 @@ bool modest_audio_cat_should_mute(const AudioCatNode *nodes, uint32_t count,
     }
 
     const AudioCatNode *n = &nodes[node_pos];
-    /* Mute all music, score, interactive music, and radio */
     if (n->name_hash == AUDCAT_MUSIC_SLIDER) return true;
-    /* Mute cutscene SFX / reverb bed (scripted dialogue runs on SPEECH_SCRIPTED) */
     if (n->name_hash == AUDCAT_CUTSCENES) return true;
 
-    /* Mute all non-speech world SFX subtrees (ambience, water, peds, vehicles, weapons, etc.) */
     if (idx_world >= 0 && n->parent_idx == idx_world) {
         return n->name_hash != AUDCAT_SPEECH;
     }
 
-    /* Within SPEECH, mute pain/breathing/non-verbal vocalizations; optionally mute ambient chatter */
     if (idx_speech >= 0 && n->parent_idx == idx_speech) {
         if (n->name_hash == AUDCAT_SPEECH_PAIN ||
             n->name_hash == AUDCAT_SPEECH_BREATHING ||
@@ -503,24 +558,20 @@ ModestFastFwdAction modest_fastfwd_evaluate(uint32_t elapsed_ticks,
                                             float max_time_seen,
                                             bool rate_restored,
                                             uint32_t rate_restored_elapsed) {
-    /* Hard ceiling (~6s at 30 Hz): never stay trapped in a blackout */
     if (elapsed_ticks >= 180u) {
         return FASTFWD_ABORT_BLACKOUT;
     }
 
     if (!rate_restored) {
-        /* Playback timeline wrapped backwards (looping AnimScene or overshot end trigger) */
         if (cur_time >= 0.0f && max_time_seen > 0.5f && (cur_time + 0.25f) < max_time_seen) {
             return FASTFWD_RESTORE_RATE_1X;
         }
-        /* Soft cap (~3s at 6x = 18s of scene time): restore 1.0x so script exit windows fire cleanly */
         if (elapsed_ticks >= 90u) {
             return FASTFWD_RESTORE_RATE_1X;
         }
         return FASTFWD_CONTINUE;
     }
 
-    /* After restoring 1.0x, allow ~2s for the scene's normal exit trigger before aborting blackout */
     if (elapsed_ticks >= rate_restored_elapsed && (elapsed_ticks - rate_restored_elapsed) >= 60u) {
         return FASTFWD_ABORT_BLACKOUT;
     }
